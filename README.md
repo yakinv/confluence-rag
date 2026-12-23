@@ -1,12 +1,12 @@
 # confluence-rag
 
-Локальная индексация документации Confluence Data Center 8.2.3 и полнотекстовый поиск по ней.
+Локальная индексация документации Confluence Data Center 8.2.3 и полнотекстовый/семантический поиск по ней.
 
 Проект предназначен для использования VeAI как вспомогательного механизма поиска релевантных документов. **Confluence остаётся единственным источником истины** — локальный индекс является производным представлением и не подменяет оригинальные страницы.
 
-> Реализован **первый рабочий этап**: подключение к Confluence, индексация страниц
-> документационного пространства в локальную SQLite-базу и полнотекстовый поиск (FTS5).
-> Векторный поиск, RAG и MCP-интерфейс реализуются на последующих этапах.
+> Реализованы **этапы 1-5**: подключение к Confluence, индексация страниц,
+> полнотекстовый поиск (FTS5), локальные embeddings, векторный поиск, гибридный поиск (RRF)
+> и MCP-сервер для интеграции с AI-агентами.
 
 ## Технологии
 
@@ -14,10 +14,11 @@
 - Maven;
 - JDK `HttpClient` (без внешних HTTP-библиотек);
 - SQLite JDBC + **FTS5** (полнотекстовый поиск);
+- **ONNX Runtime** (локальные embeddings через `multilingual-e5-small` INT8);
+- **sqlite-vec** (векторный поиск в SQLite);
+- **MCP Java SDK** (STDIO-сервер для интеграции с AI-агентами);
 - Jackson (разбор JSON REST API);
 - JUnit 5 (тесты).
-
-Зависимости для embeddings, векторного поиска и RAG на данном этапе **не добавляются**.
 
 ## Структура проекта
 
@@ -30,15 +31,21 @@ confluence-rag/
 ├── docs/
 │   ├── ARCHITECTURE.md          # Компоненты, схема данных, статус
 │   └── CONFLUENCE_SYNC_RESEARCH.md
+├── models/                      # Локальные модели (не в Git)
+│   ├── multilingual-e5-small-int8/   # ONNX модель embeddings
+│   └── sqlite-vec/                  # sqlite-vec DLL
 └── src/
     ├── main/java/org/example/confluencerag/
-    │   ├── Main.java            # CLI: sync / search
+    │   ├── Main.java            # CLI: sync / search / vector-search / hybrid-search / mcp
     │   ├── config/ConfluenceRagConfig.java
     │   ├── confluence/          # REST-клиент (список, содержимое, пагинация)
     │   ├── parse/               # Разбор body.storage (XML) в блоки
     │   ├── chunk/               # Разбиение на фрагменты
-    │   ├── storage/             # SQLite-хранилище (метаданные, фрагменты, FTS5)
-    │   └── sync/                # Синхронизация индекса
+    │   ├── embed/               # Локальные embeddings (ONNX Runtime)
+    │   ├── storage/             # SQLite-хранилище (метаданные, фрагменты, FTS5, векторы)
+    │   ├── search/              # Гибридный поиск (RRF)
+    │   ├── sync/                # Синхронизация индекса
+    │   └── mcp/                 # MCP STDIO-сервер
     └── test/java/org/example/confluencerag/   # unit-тесты всех компонентов
 ```
 
@@ -46,7 +53,8 @@ confluence-rag/
 
 - JDK 21+ (сборка выполняется с `release=21`);
 - Maven 3.9+;
-- доступ к Confluence Data Center 8.2.3 (для `sync`).
+- доступ к Confluence Data Center 8.2.3 (для `sync`);
+- локальные модели embeddings (см. ниже).
 
 ## Конфигурация
 
@@ -58,8 +66,10 @@ confluence-rag/
 | `CONFLUENCE_TOKEN` | да (для `sync`) | Personal Access Token (секрет) |
 | `CONFLUENCE_DOCUMENTATION_SPACE_KEY` | да (для `sync`) | Ключ документационного пространства (единственного индексируемого) |
 | `CONFLUENCE_RAG_DB_PATH` | нет | Путь к локальному хранилищу индекса (по умолчанию `data/index.db`) |
+| `CONFLUENCE_RAG_MODEL_DIR` | нет | Путь к каталогу с моделью embeddings (по умолчанию `models/multilingual-e5-small-int8`) |
+| `CONFLUENCE_RAG_SQLITE_VEC_DLL` | нет | Путь к DLL sqlite-vec (по умолчанию `models/sqlite-vec/vec0.dll`) |
 
-Команда `search` использует только `CONFLUENCE_RAG_DB_PATH` — токен и URL не требуются.
+Команды `search`, `vector-search`, `hybrid-search` и `mcp` используют только локальные данные — токен и URL не требуются.
 
 ## Сборка и запуск
 
@@ -82,17 +92,70 @@ java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar sync
 
 # Полнотекстовый поиск по локальному индексу
 java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar search "настройка токена" 10
+
+# Векторный поиск (семантический)
+java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar vector-search "как настроить интеграцию" 10
+
+# Гибридный поиск (FTS + векторный, RRF)
+java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar hybrid-search "как настроить интеграцию" 10
+
+# MCP-сервер (STDIO)
+java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar mcp
 ```
 
-## Этапы дальнейшей разработки
+## Этапы разработки
 
 1. ~~Клиент Confluence и получение страниц~~ — реализовано.
 2. ~~Обработка и разбиение документов на фрагменты~~ — реализовано.
 3. ~~Локальное хранилище (SQLite) и полнотекстовый поиск (FTS5)~~ — реализовано.
-4. Семантический поиск на локальном векторном решении.
-5. Интеграция с VeAI как механизма поиска (MCP-сервер).
+4. ~~Семантический поиск на локальном векторном решении~~ — реализовано.
+5. ~~Интеграция с VeAI как механизма поиска (MCP-сервер)~~ — реализовано.
 
-Каждый этап согласуется отдельно; переход к реализации без согласования не выполняется.
+## MCP-сервер
+
+MCP-сервер предоставляет инструмент `search_documentation` для поиска в локальном RAG-индексе.
+
+### Параметры
+
+| Параметр | Тип | Обязательный | Описание |
+|---|---|---|---|
+| `query` | string | да | Поисковый вопрос |
+| `limit` | integer | нет | Количество результатов (по умолчанию 10, максимум 20) |
+
+### Пример использования
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "search_documentation",
+    "arguments": {
+      "query": "как настроить интеграцию",
+      "limit": 5
+    }
+  }
+}
+```
+
+### Результат
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Найдено 5 результатов:\n\n[1] Название страницы\n    URL: ...\n    ..."
+      }
+    ],
+    "isError": false
+  }
+}
+```
 
 ## Лицензия
 

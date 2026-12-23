@@ -13,6 +13,7 @@ import org.example.confluencerag.config.ConfluenceRagConfig;
 import org.example.confluencerag.confluence.ConfluenceClient;
 import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.parse.Parser;
+import org.example.confluencerag.mcp.McpServerRunner;
 import org.example.confluencerag.search.HybridSearchService;
 import org.example.confluencerag.storage.SearchResult;
 import org.example.confluencerag.storage.SqliteStore;
@@ -46,6 +47,7 @@ public final class Main {
             case "search" -> runSearch(args);
             case "vector-search" -> runVectorSearch(args);
             case "hybrid-search" -> runHybridSearch(args);
+            case "mcp" -> runMcpServer();
             case "help", "--help", "-h" -> printUsage();
             default -> {
                 System.err.println("Неизвестная команда: " + command);
@@ -254,12 +256,37 @@ public final class Main {
         }
     }
 
+    private static void runMcpServer() {
+        ConfluenceRagConfig config = ConfluenceRagConfig.fromEnvironment();
+        
+        try {
+            McpServerRunner server = McpServerRunner.start(config);
+            
+            // Регистрируем shutdown hook для корректного завершения
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.err.println("Получен сигнал завершения...");
+                server.close();
+            }));
+            
+            // Ожидаем завершения
+            server.awaitTermination();
+        } catch (Exception e) {
+            System.err.println("Ошибка запуска MCP-сервера: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
     private static void printUsage() {
         System.out.println("Использование:");
         System.out.println("  java -jar confluence-rag.jar sync");
         System.out.println("  java -jar confluence-rag.jar search \"запрос\" [limit]");
         System.out.println("  java -jar confluence-rag.jar vector-search \"запрос\" [limit]");
         System.out.println("  java -jar confluence-rag.jar hybrid-search \"запрос\" [limit]");
+        System.out.println("  java -jar confluence-rag.jar mcp");
+        System.out.println();
+        System.out.println("MCP-сервер:");
+        System.out.println("  Запускает MCP STDIO-сервер для поиска в локальном RAG-индексе.");
+        System.out.println("  Инструмент: search_documentation(query, limit)");
     }
 
     /**
