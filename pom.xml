@@ -51,6 +51,13 @@
             <version>1.7.36</version>
         </dependency>
 
+        <!-- ONNX Runtime для локального inference embeddings -->
+        <dependency>
+            <groupId>com.microsoft.onnxruntime</groupId>
+            <artifactId>onnxruntime</artifactId>
+            <version>1.17.1</version>
+        </dependency>
+
         <!-- Unit tests -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>

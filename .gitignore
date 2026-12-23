@@ -20,6 +20,11 @@ data/
 *.sqlite
 *.sqlite3
 
+# Локальные модели (embeddings)
+models/
+*.onnx
+*.onnx.data
+
 # --- Локальное состояние инструментов ---
 .neo/
 

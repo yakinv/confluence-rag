@@ -23,13 +23,17 @@ public final class ConfluenceRagConfig {
     public static final String ENV_SPACE_KEY = "CONFLUENCE_DOCUMENTATION_SPACE_KEY";
     /** Путь к локальному хранилищу индекса (по умолчанию {@code data/index.db}). */
     public static final String ENV_DB_PATH = "CONFLUENCE_RAG_DB_PATH";
+    /** Путь к каталогу с моделью embeddings (по умолчанию {@code models/multilingual-e5-small-int8}). */
+    public static final String ENV_MODEL_DIR = "CONFLUENCE_RAG_MODEL_DIR";
 
     public static final String DEFAULT_DB_PATH = "data/index.db";
+    public static final String DEFAULT_MODEL_DIR = "models/multilingual-e5-small-int8";
 
     private final String baseUrl;
     private final String token;
     private final String spaceKey;
     private final String dbPath;
+    private final String modelDir;
 
     /**
      * Создаёт конфигурацию из произвольного набора переменных окружения.
@@ -43,6 +47,7 @@ public final class ConfluenceRagConfig {
         this.token = require(env, ENV_TOKEN);
         this.spaceKey = require(env, ENV_SPACE_KEY);
         this.dbPath = env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH);
+        this.modelDir = env.getOrDefault(ENV_MODEL_DIR, DEFAULT_MODEL_DIR);
     }
 
     /** Создаёт конфигурацию из реального окружения процесса. */
@@ -81,6 +86,10 @@ public final class ConfluenceRagConfig {
 
     public String getDbPath() {
         return dbPath;
+    }
+
+    public String getModelDir() {
+        return modelDir;
     }
 
     /** Ошибка конфигурации: отсутствует или некорректен обязательный параметр. */
