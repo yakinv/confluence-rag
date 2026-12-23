@@ -10,6 +10,7 @@ import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.ServerCapabilities;
 import io.modelcontextprotocol.spec.McpSchema.TextContent;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
+import io.modelcontextprotocol.spec.McpSchema.ToolAnnotations;
 import org.example.confluencerag.config.ConfluenceRagConfig;
 import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.search.HybridSearchService;
@@ -121,6 +122,13 @@ public final class McpServerRunner {
 
         Tool searchTool = Tool.builder("search_documentation", inputSchema)
                 .description("Поиск информации в локальном RAG-индексе Confluence")
+                .annotations(ToolAnnotations.builder()
+                        .title("Search Confluence RAG documentation")
+                        .readOnlyHint(true)
+                        .destructiveHint(false)
+                        .idempotentHint(true)
+                        .openWorldHint(true)
+                        .build())
                 .build();
 
         McpSyncServer server = McpServer.sync(transportProvider)
