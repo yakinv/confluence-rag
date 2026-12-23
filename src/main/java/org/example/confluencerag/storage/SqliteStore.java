@@ -25,12 +25,46 @@ public final class SqliteStore implements AutoCloseable {
     private final Connection conn;
 
     public SqliteStore(String dbPath) {
+        this(dbPath, null);
+    }
+
+    /**
+     * Открывает SQLite-базу с поддержкой sqlite-vec.
+     *
+     * @param dbPath путь к базе
+     * @param sqliteVecDll путь к DLL sqlite-vec (или null, если не нужен)
+     */
+    public SqliteStore(String dbPath, String sqliteVecDll) {
         Objects.requireNonNull(dbPath, "dbPath");
         try {
-            this.conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+            // Включаем загрузку расширений, если указан DLL
+            String url = sqliteVecDll != null 
+                    ? "jdbc:sqlite:" + dbPath + "?enable_load_extension=true" 
+                    : "jdbc:sqlite:" + dbPath;
+            this.conn = DriverManager.getConnection(url);
+            if (sqliteVecDll != null) {
+                loadSqliteVec(sqliteVecDll);
+            }
             createSchema();
         } catch (SQLException e) {
             throw new StorageException("Не удалось открыть/создать SQLite-базу: " + dbPath, e);
+        }
+    }
+
+    private void loadSqliteVec(String dllPath) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            String safePath = dllPath.replace("\\", "/").replace("'", "''");
+            st.execute("SELECT load_extension('" + safePath + "')");
+        }
+        // Проверяем версию
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT vec_version()")) {
+            if (rs.next()) {
+                String version = rs.getString(1);
+                if (!version.startsWith("v0.1.9")) {
+                    throw new StorageException("Неожиданная версия sqlite-vec: " + version);
+                }
+            }
         }
     }
 
@@ -66,6 +100,118 @@ public final class SqliteStore implements AutoCloseable {
     }
 
     /**
+     * Возвращает JDBC-соединение (для VectorStore).
+     */
+    public Connection getConnection() {
+        return conn;
+    }
+
+    /**
+     * Создаёт таблицу vec_chunks (если не существует).
+     *
+     * @param dimension размерность векторов
+     */
+    public void createVectorSchema(int dimension) {
+        VectorStore vectorStore = new VectorStore(conn, dimension);
+        vectorStore.createSchema();
+    }
+
+    /**
+     * Начинает транзакцию (для внешнего управления).
+     */
+    public void beginTransaction() {
+        try {
+            conn.setAutoCommit(false);
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось начать транзакцию", e);
+        }
+    }
+
+    /**
+     * Коммитит текущую транзакцию.
+     */
+    public void commitTransaction() {
+        try {
+            conn.commit();
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось завершить транзакцию", e);
+        } finally {
+            restoreAutoCommit();
+        }
+    }
+
+    /**
+     * Откатывает текущую транзакцию.
+     */
+    public void rollbackTransaction() {
+        rollbackQuietly();
+        restoreAutoCommit();
+    }
+
+    /**
+     * Удаляет данные страницы (chunks и FTS), но не саму страницу.
+     */
+    public void deletePageData(long pageId) {
+        try {
+            deletePageDataInternal(pageId);
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось удалить данные страницы " + pageId, e);
+        }
+    }
+
+    /**
+     * Сохраняет строку страницы.
+     */
+    public void upsertPageRow(PageContent page) {
+        try {
+            upsertPageRowInternal(page);
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось сохранить страницу " + page.id(), e);
+        }
+    }
+
+    /**
+     * Вставляет chunks и возвращает их ID.
+     */
+    public List<Long> insertChunksAndGetIds(PageContent page, List<Chunk> chunks) {
+        try {
+            return insertChunksInternal(page, chunks);
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось вставить chunks для страницы " + page.id(), e);
+        }
+    }
+
+    /**
+     * Возвращает ID chunks для страницы.
+     */
+    public List<Long> getChunkIdsForPage(long pageId) {
+        List<Long> ids = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT chunk_id FROM chunks WHERE page_id = ? ORDER BY ordinal")) {
+            ps.setLong(1, pageId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    ids.add(rs.getLong(1));
+                }
+            }
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось получить chunk IDs для страницы " + pageId, e);
+        }
+        return ids;
+    }
+
+    /**
+     * Удаляет строку страницы.
+     */
+    public void deletePageRow(long pageId) {
+        try (PreparedStatement delPage = conn.prepareStatement("DELETE FROM pages WHERE page_id = ?")) {
+            delPage.setLong(1, pageId);
+            delPage.executeUpdate();
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось удалить страницу " + pageId, e);
+        }
+    }
+
+    /**
      * Сохраняет страницу и заменяет её фрагменты новыми в одной транзакции.
      * При ошибке транзакция откатывается — прежний индекс страницы сохраняется.
      */
@@ -78,9 +224,9 @@ public final class SqliteStore implements AutoCloseable {
             throw new StorageException("Не удалось начать транзакцию", e);
         }
         try {
-            deletePageData(page.id());
-            upsertPageRow(page);
-            insertChunks(page, chunks);
+            deletePageDataInternal(page.id());
+            upsertPageRowInternal(page);
+            insertChunksInternal(page, chunks);
             conn.commit();
         } catch (SQLException e) {
             rollbackQuietly();
@@ -98,7 +244,7 @@ public final class SqliteStore implements AutoCloseable {
             throw new StorageException("Не удалось начать транзакцию", e);
         }
         try {
-            deletePageData(pageId);
+            deletePageDataInternal(pageId);
             try (PreparedStatement delPage = conn.prepareStatement("DELETE FROM pages WHERE page_id = ?")) {
                 delPage.setLong(1, pageId);
                 delPage.executeUpdate();
@@ -139,7 +285,7 @@ public final class SqliteStore implements AutoCloseable {
             return List.of();
         }
         String sql = """
-                SELECT p.page_id, p.title, p.url, p.version, c.heading_path, c.text,
+                SELECT c.chunk_id, p.page_id, p.title, p.url, p.version, c.heading_path, c.text,
                        bm25(chunks_fts) AS rank
                 FROM chunks_fts f
                 JOIN chunks c ON c.chunk_id = f.rowid
@@ -157,8 +303,8 @@ public final class SqliteStore implements AutoCloseable {
                 while (rs.next()) {
                     pos++;
                     out.add(new SearchResult(
-                            rs.getLong(1), rs.getString(2), rs.getString(3), rs.getInt(4),
-                            rs.getString(5), rs.getString(6), rs.getDouble(7), pos));
+                            rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getInt(5),
+                            rs.getString(6), rs.getString(7), rs.getDouble(8), pos));
                 }
             }
         } catch (SQLException e) {
@@ -169,7 +315,7 @@ public final class SqliteStore implements AutoCloseable {
 
     // --- внутренняя реализация ---
 
-    private void deletePageData(long pageId) throws SQLException {
+    private void deletePageDataInternal(long pageId) throws SQLException {
         try (PreparedStatement delFts = conn.prepareStatement(
                 "DELETE FROM chunks_fts WHERE rowid IN (SELECT chunk_id FROM chunks WHERE page_id = ?)")) {
             delFts.setLong(1, pageId);
@@ -181,7 +327,7 @@ public final class SqliteStore implements AutoCloseable {
         }
     }
 
-    private void upsertPageRow(PageContent page) throws SQLException {
+    private void upsertPageRowInternal(PageContent page) throws SQLException {
         String now = Instant.now().toString();
         try (PreparedStatement up = conn.prepareStatement(
                 "INSERT INTO pages(page_id, space_key, title, url, version, indexed_at) VALUES (?,?,?,?,?,?) "
@@ -198,7 +344,8 @@ public final class SqliteStore implements AutoCloseable {
         }
     }
 
-    private void insertChunks(PageContent page, List<Chunk> chunks) throws SQLException {
+    private List<Long> insertChunksInternal(PageContent page, List<Chunk> chunks) throws SQLException {
+        List<Long> chunkIds = new ArrayList<>();
         try (PreparedStatement insChunk = conn.prepareStatement(
                 "INSERT INTO chunks(page_id, ordinal, heading_path, text, token_count) VALUES (?,?,?,?,?)",
                 Statement.RETURN_GENERATED_KEYS);
@@ -214,6 +361,7 @@ public final class SqliteStore implements AutoCloseable {
                 insChunk.executeUpdate();
                 try (ResultSet keys = insChunk.getGeneratedKeys()) {
                     long chunkId = keys.next() ? keys.getLong(1) : -1L;
+                    chunkIds.add(chunkId);
                     insFts.setLong(1, chunkId);
                     insFts.setString(2, page.title());
                     insFts.setString(3, c.headingPath());
@@ -222,6 +370,7 @@ public final class SqliteStore implements AutoCloseable {
                 }
             }
         }
+        return chunkIds;
     }
 
     /**

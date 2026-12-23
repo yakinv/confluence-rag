@@ -12,6 +12,6 @@ package org.example.confluencerag.storage;
  * @param rank        ранг релевантности (bm25; меньше — релевантнее)
  * @param position    порядковый номер результата (с 1)
  */
-public record SearchResult(long pageId, String title, String url, int version,
+public record SearchResult(long chunkId, long pageId, String title, String url, int version,
                            String headingPath, String text, double rank, int position) {
 }

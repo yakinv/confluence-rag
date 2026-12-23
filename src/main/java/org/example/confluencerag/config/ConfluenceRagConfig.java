@@ -25,15 +25,19 @@ public final class ConfluenceRagConfig {
     public static final String ENV_DB_PATH = "CONFLUENCE_RAG_DB_PATH";
     /** Путь к каталогу с моделью embeddings (по умолчанию {@code models/multilingual-e5-small-int8}). */
     public static final String ENV_MODEL_DIR = "CONFLUENCE_RAG_MODEL_DIR";
+    /** Путь к DLL sqlite-vec (по умолчанию {@code models/sqlite-vec/vec0.dll}). */
+    public static final String ENV_SQLITE_VEC_DLL = "CONFLUENCE_RAG_SQLITE_VEC_DLL";
 
     public static final String DEFAULT_DB_PATH = "data/index.db";
     public static final String DEFAULT_MODEL_DIR = "models/multilingual-e5-small-int8";
+    public static final String DEFAULT_SQLITE_VEC_DLL = "models/sqlite-vec/vec0.dll";
 
     private final String baseUrl;
     private final String token;
     private final String spaceKey;
     private final String dbPath;
     private final String modelDir;
+    private final String sqliteVecDll;
 
     /**
      * Создаёт конфигурацию из произвольного набора переменных окружения.
@@ -48,6 +52,7 @@ public final class ConfluenceRagConfig {
         this.spaceKey = require(env, ENV_SPACE_KEY);
         this.dbPath = env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH);
         this.modelDir = env.getOrDefault(ENV_MODEL_DIR, DEFAULT_MODEL_DIR);
+        this.sqliteVecDll = env.getOrDefault(ENV_SQLITE_VEC_DLL, DEFAULT_SQLITE_VEC_DLL);
     }
 
     /** Создаёт конфигурацию из реального окружения процесса. */
@@ -90,6 +95,10 @@ public final class ConfluenceRagConfig {
 
     public String getModelDir() {
         return modelDir;
+    }
+
+    public String getSqliteVecDll() {
+        return sqliteVecDll;
     }
 
     /** Ошибка конфигурации: отсутствует или некорректен обязательный параметр. */

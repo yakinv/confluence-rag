@@ -17,8 +17,10 @@ import org.example.confluencerag.confluence.PageRef;
 import org.example.confluencerag.parse.ParseException;
 import org.example.confluencerag.parse.ParsedBlock;
 import org.example.confluencerag.parse.Parser;
+import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.storage.PageMeta;
 import org.example.confluencerag.storage.SqliteStore;
+import org.example.confluencerag.storage.VectorStore;
 
 /**
  * Синхронизация локального индекса с Confluence.
@@ -44,12 +46,21 @@ public final class Synchronizer {
     private final SqliteStore store;
     private final Parser parser;
     private final Chunker chunker;
+    private final EmbeddingService embeddingService;
+    private final VectorStore vectorStore;
 
     public Synchronizer(ConfluenceClient client, SqliteStore store, Parser parser, Chunker chunker) {
+        this(client, store, parser, chunker, null, null);
+    }
+
+    public Synchronizer(ConfluenceClient client, SqliteStore store, Parser parser, Chunker chunker,
+                        EmbeddingService embeddingService, VectorStore vectorStore) {
         this.client = client;
         this.store = store;
         this.parser = parser;
         this.chunker = chunker;
+        this.embeddingService = embeddingService;
+        this.vectorStore = vectorStore;
     }
 
     public SyncReport sync(String spaceKey) {
@@ -99,7 +110,14 @@ public final class Synchronizer {
                 }
                 List<ParsedBlock> blocks = parser.parse(content.bodyStorage());
                 List<Chunk> chunks = chunker.chunk(blocks);
-                store.upsertPage(content, chunks);
+                
+                // Сохраняем chunks и генерируем embeddings в одной транзакции
+                if (embeddingService != null && vectorStore != null) {
+                    upsertPageWithVectors(content, chunks);
+                } else {
+                    store.upsertPage(content, chunks);
+                }
+                
                 if (oldVersion == null) {
                     added++;
                 } else {
@@ -107,7 +125,7 @@ public final class Synchronizer {
                 }
             } catch (ConfluenceException e) {
                 if (e.isNotFound()) {
-                    store.deletePage(ref.id());
+                    deletePageWithVectors(ref.id());
                     removed++;
                 } else {
                     failed++;
@@ -124,11 +142,74 @@ public final class Synchronizer {
         // Удаление отсутствующих — только после успешно полученного полного списка.
         for (Long id : existing.keySet()) {
             if (!remoteIds.contains(id)) {
-                store.deletePage(id);
+                deletePageWithVectors(id);
                 removed++;
             }
         }
 
         return new SyncReport(added, updated, unchanged, removed, failed, true, null);
+    }
+
+    /**
+     * Сохраняет страницу с chunks и векторами в одной транзакции.
+     * При ошибке транзакция откатывается — прежний индекс сохраняется.
+     */
+    private void upsertPageWithVectors(PageContent page, List<Chunk> chunks) {
+        VectorStore vectorStore = new VectorStore(store.getConnection(), 384);
+        
+        // Начинаем транзакцию
+        store.beginTransaction();
+        try {
+            // 1. Удаляем старые данные страницы
+            store.deletePageData(page.id());
+            vectorStore.deleteVectorsForPage(page.id());
+            
+            // 2. Сохраняем страницу
+            store.upsertPageRow(page);
+            
+            // 3. Вставляем chunks и FTS
+            List<Long> chunkIds = store.insertChunksAndGetIds(page, chunks);
+            
+            // 4. Генерируем embeddings и сохраняем векторы
+            for (int i = 0; i < chunks.size(); i++) {
+                float[] embedding = embeddingService.embedDocument(chunks.get(i).text());
+                vectorStore.upsertVector(chunkIds.get(i), embedding);
+            }
+            
+            // 5. Коммитим
+            store.commitTransaction();
+        } catch (Exception e) {
+            // Откатываем при любой ошибке
+            store.rollbackTransaction();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Не удалось сохранить страницу с векторами: " + page.id(), e);
+        }
+    }
+
+    /**
+     * Удаляет страницу с chunks и векторами в одной транзакции.
+     */
+    private void deletePageWithVectors(long pageId) {
+        store.beginTransaction();
+        try {
+            // Удаляем векторы (если векторное хранилище доступно)
+            if (vectorStore != null) {
+                vectorStore.deleteVectorsForPage(pageId);
+            }
+            // Удаляем chunks и FTS
+            store.deletePageData(pageId);
+            // Удаляем страницу
+            store.deletePageRow(pageId);
+            // Коммитим
+            store.commitTransaction();
+        } catch (Exception e) {
+            store.rollbackTransaction();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Не удалось удалить страницу: " + pageId, e);
+        }
     }
 }
