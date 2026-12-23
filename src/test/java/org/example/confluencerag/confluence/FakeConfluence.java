@@ -1,0 +1,117 @@
+package org.example.confluencerag.confluence;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+/**
+ * Изолированный локальный HTTP-сервер, имитирующий Confluence REST API.
+ *
+ * <p>Список страниц отдаётся очередью заранее заданных JSON-ответов (для проверки
+ * пагинации); содержимое страниц — по ID (JSON или HTTP-статус). Сервер запоминает
+ * последний заголовок {@code Authorization} для проверки передачи токена.
+ */
+public final class FakeConfluence implements AutoCloseable {
+
+    private final HttpServer server;
+    private final Queue<String> listResponses = new ConcurrentLinkedQueue<>();
+    private final Map<String, Object> content = new ConcurrentHashMap<>();
+    private volatile String lastAuth;
+    private volatile int listErrorStatus = 0;
+    private final java.util.concurrent.atomic.AtomicInteger listRequests = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger contentRequests = new java.util.concurrent.atomic.AtomicInteger();
+
+    public FakeConfluence() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/rest/api/content", this::handle);
+        server.start();
+    }
+
+    private void handle(HttpExchange ex) {
+        try {
+            lastAuth = ex.getRequestHeaders().getFirst("Authorization");
+            String path = ex.getRequestURI().getPath();
+            if (path.equals("/rest/api/content")) {
+                listRequests.incrementAndGet();
+            } else {
+                contentRequests.incrementAndGet();
+            }
+            String response;
+            int status = 200;
+            if (path.equals("/rest/api/content")) {
+                if (listErrorStatus != 0) {
+                    status = listErrorStatus;
+                    response = "{\"message\":\"error\"}";
+                } else {
+                    response = listResponses.poll();
+                    if (response == null) {
+                        response = "{\"results\":[]}";
+                    }
+                }
+            } else {
+                String id = path.substring("/rest/api/content/".length());
+                Object v = content.get(id);
+                if (v instanceof Integer i) {
+                    status = i;
+                    response = "{\"message\":\"error\"}";
+                } else if (v instanceof String s) {
+                    response = s;
+                } else {
+                    status = 404;
+                    response = "{\"message\":\"No content found with id\"}";
+                }
+            }
+            byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(status, bytes.length);
+            ex.getResponseBody().write(bytes);
+        } catch (IOException ignored) {
+            // тестовый сервер: ошибки записи не критичны
+        } finally {
+            ex.close();
+        }
+    }
+
+    public String baseUrl() {
+        return "http://127.0.0.1:" + server.getAddress().getPort();
+    }
+
+    public void enqueueList(String json) {
+        listResponses.add(json);
+    }
+
+    public void setContent(String id, String json) {
+        content.put(id, json);
+    }
+
+    public void setStatus(String id, int status) {
+        content.put(id, status);
+    }
+
+    public void setListError(int status) {
+        this.listErrorStatus = status;
+    }
+
+    public String lastAuth() {
+        return lastAuth;
+    }
+
+    public int listRequests() {
+        return listRequests.get();
+    }
+
+    public int contentRequests() {
+        return contentRequests.get();
+    }
+
+    @Override
+    public void close() {
+        server.stop(0);
+    }
+}

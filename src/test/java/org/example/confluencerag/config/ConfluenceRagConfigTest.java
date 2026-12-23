@@ -46,4 +46,28 @@ class ConfluenceRagConfigTest {
 
         assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env));
     }
+
+    @Test
+    void rejectsMissingSpaceKey() {
+        Map<String, String> env = validEnv();
+        env.remove(ConfluenceRagConfig.ENV_SPACE_KEY);
+
+        assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env));
+    }
+
+    @Test
+    void stripsTrailingSlashFromBaseUrl() {
+        Map<String, String> env = validEnv();
+        env.put(ConfluenceRagConfig.ENV_BASE_URL, "https://confluence.example.com/");
+
+        assertEquals("https://confluence.example.com", new ConfluenceRagConfig(env).getBaseUrl());
+    }
+
+    @Test
+    void stripsMultipleTrailingSlashesFromBaseUrl() {
+        Map<String, String> env = validEnv();
+        env.put(ConfluenceRagConfig.ENV_BASE_URL, "https://confluence.example.com///");
+
+        assertEquals("https://confluence.example.com", new ConfluenceRagConfig(env).getBaseUrl());
+    }
 }

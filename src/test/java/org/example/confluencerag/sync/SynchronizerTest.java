@@ -1,0 +1,226 @@
+package org.example.confluencerag.sync;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Path;
+import org.example.confluencerag.chunk.ApproximateTokenCounter;
+import org.example.confluencerag.chunk.Chunker;
+import org.example.confluencerag.confluence.ConfluenceClient;
+import org.example.confluencerag.confluence.FakeConfluence;
+import org.example.confluencerag.parse.Parser;
+import org.example.confluencerag.storage.SqliteStore;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class SynchronizerTest {
+
+    @TempDir
+    Path tempDir;
+
+    private FakeConfluence fake;
+    private ConfluenceClient client;
+    private SqliteStore store;
+    private Synchronizer synchronizer;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        fake = new FakeConfluence();
+        client = new ConfluenceClient(fake.baseUrl(), "token");
+        store = new SqliteStore(tempDir.resolve("index.db").toString());
+        synchronizer = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()));
+    }
+
+    @AfterEach
+    void tearDown() {
+        client.close();
+        store.close();
+        fake.close();
+    }
+
+    private static String listJson(String... pages) {
+        StringBuilder sb = new StringBuilder("{\"results\":[");
+        for (int i = 0; i < pages.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(pages[i]);
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private static String pageJson(long id, String title, int version) {
+        return """
+                {"id":"%d","title":"%s","status":"current",
+                 "version":{"number":%d},"space":{"key":"SPC"}}
+                """.formatted(id, title, version);
+    }
+
+    private static String contentJson(long id, String title, int version, String body) {
+        return """
+                {"id":"%d","title":"%s","space":{"key":"SPC"},
+                 "version":{"number":%d},"body":{"storage":{"value":"%s"}}}
+                """.formatted(id, title, version, body);
+    }
+
+    @Test
+    void initialIndexingAddsAllPages() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1), pageJson(2, "Вторая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>содержимое первой</p>"));
+        fake.setContent("2", contentJson(2, "Вторая", 1, "<p>содержимое второй</p>"));
+
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertTrue(report.listComplete());
+        assertEquals(2, report.added());
+        assertEquals(0, report.updated());
+        assertEquals(2, store.existingPages().size());
+        assertEquals(1, store.search("содержимое первой", 10).size());
+    }
+
+    @Test
+    void reRunWithoutChangesDoesNotReload() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>текст</p>"));
+        synchronizer.sync("SPC");
+        int contentAfterFirst = fake.contentRequests();
+
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.unchanged());
+        assertEquals(0, report.added());
+        assertEquals(0, report.updated());
+        assertEquals(contentAfterFirst, fake.contentRequests(), "неизменённая страница не должна перезагружаться");
+    }
+
+    @Test
+    void updatesChangedPage() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>старая версия</p>"));
+        synchronizer.sync("SPC");
+
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>новая версия</p>"));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.updated());
+        assertEquals(0, store.search("старая версия", 10).size());
+        assertEquals(1, store.search("новая версия", 10).size());
+        assertEquals(2, store.existingPages().get(0).version());
+    }
+
+    @Test
+    void excludesPageThatReturns404() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>текст</p>"));
+        synchronizer.sync("SPC");
+
+        // Страница в списке, но содержимое уже недоступно (404).
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setStatus("1", 404);
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.removed());
+        assertTrue(store.existingPages().isEmpty());
+    }
+
+    @Test
+    void deletesPageMissingFromFullList() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1), pageJson(2, "Вторая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>первая</p>"));
+        fake.setContent("2", contentJson(2, "Вторая", 1, "<p>вторая</p>"));
+        synchronizer.sync("SPC");
+        assertEquals(2, store.existingPages().size());
+
+        // Теперь в списке только первая — вторая удалена.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.removed());
+        assertEquals(1, store.existingPages().size());
+        assertEquals(0, store.search("вторая", 10).size());
+    }
+
+    @Test
+    void refusesDeletionWhenListNotObtained() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>текст</p>"));
+        synchronizer.sync("SPC");
+        assertEquals(1, store.existingPages().size());
+
+        // Список не получен (ошибка HTTP) — ничего не удаляем.
+        fake.setListError(500);
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertFalse(report.listComplete());
+        assertEquals(1, store.existingPages().size(), "при неполученном списке индекс не должен меняться");
+        assertEquals(1, store.search("текст", 10).size());
+    }
+
+    @Test
+    void keepsOldIndexOnLoadError() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>рабочий текст</p>"));
+        synchronizer.sync("SPC");
+
+        // Изменилась версия, но загрузка завершилась ошибкой.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setStatus("1", 500);
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.failed());
+        assertEquals(1, store.existingPages().size(), "страница должна остаться в индексе");
+        assertEquals(1, store.search("рабочий текст", 10).size(), "прежний индекс сохранён");
+    }
+
+    @Test
+    void keepsOldIndexOnParseError() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>рабочий текст</p>"));
+        synchronizer.sync("SPC");
+
+        // Изменилась версия, но содержимое — некорректный XML.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>незакрытый абзац"));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.failed());
+        assertEquals(1, store.existingPages().size());
+        assertEquals(1, store.search("рабочий текст", 10).size(), "прежний индекс сохранён при ошибке разбора");
+    }
+
+    @Test
+    void duplicateIdInListIsProcessedOnce() {
+        // Один и тот же ID дважды в списке — обрабатывается один раз.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1), pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>текст</p>"));
+
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertTrue(report.listComplete());
+        assertEquals(1, report.added(), "страница добавлена один раз");
+        assertEquals(1, store.existingPages().size(), "одна страница в индексе");
+        assertEquals(1, fake.contentRequests(), "содержимое загружено один раз");
+    }
+
+    @Test
+    void pageFromOtherSpaceIsNotIndexed() {
+        // Страница из другого пространства — не индексируется.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", """
+                {"id":"1","title":"Первая","space":{"key":"OTHER"},
+                 "version":{"number":1},"body":{"storage":{"value":"<p>текст</p>"}}}
+                """);
+
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertTrue(report.listComplete());
+        assertEquals(0, report.added(), "страница из другого пространства не добавлена");
+        assertTrue(store.existingPages().isEmpty(), "индекс пуст");
+    }
+}

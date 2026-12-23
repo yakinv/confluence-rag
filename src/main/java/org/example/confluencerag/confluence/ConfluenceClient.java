@@ -1,0 +1,181 @@
+package org.example.confluencerag.confluence;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Клиент Confluence Data Center 8.2.3 на JDK HttpClient.
+ *
+ * <p>Токен передаётся только в заголовке {@code Authorization: Bearer ...} и
+ * никогда не попадает в сообщения об ошибках или логи: в них фигурирует лишь URL
+ * запроса (без секретов).
+ *
+ * <p>Получение списка страниц использует полноценную пагинацию по
+ * {@code _links.next}; CQL как источник перечня не применяется.
+ */
+public final class ConfluenceClient implements AutoCloseable {
+
+    /** Защита от бесконечного цикла пагинации. */
+    private static final int MAX_PAGES = 1_000_000;
+
+    private final String baseUrl;
+    private final String token;
+    private final HttpClient http;
+    private final Duration timeout;
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    /** Создаёт клиент с параметрами по умолчанию. */
+    public ConfluenceClient(String baseUrl, String token) {
+        this(baseUrl, token, HttpClient.newHttpClient(), Duration.ofSeconds(30));
+    }
+
+    /**
+     * @param baseUrl базовый URL Confluence (завершающий {@code /} допустим)
+     * @param token   Personal Access Token
+     * @param http    экземпляр {@link HttpClient} (для тестов — с локальным сервером)
+     * @param timeout таймаут одного запроса
+     */
+    public ConfluenceClient(String baseUrl, String token, HttpClient http, Duration timeout) {
+        this.baseUrl = normalizeBaseUrl(baseUrl);
+        this.token = Objects.requireNonNull(token, "token");
+        this.http = Objects.requireNonNull(http, "http");
+        this.timeout = Objects.requireNonNull(timeout, "timeout");
+    }
+
+    private static String normalizeBaseUrl(String url) {
+        if (url == null || url.isBlank()) {
+            throw new IllegalArgumentException("baseUrl is required");
+        }
+        String u = url.trim();
+        while (u.endsWith("/")) {
+            u = u.substring(0, u.length() - 1);
+        }
+        return u;
+    }
+
+    /**
+     * Получает полный список текущих ({@code status=current}) страниц пространства
+     * с пагинацией.
+     *
+     * @throws ConfluenceException если любой запрос страницы списка завершился ошибкой
+     */
+    public List<PageRef> listPages(String spaceKey) {
+        Objects.requireNonNull(spaceKey, "spaceKey");
+        List<PageRef> all = new ArrayList<>();
+        String url = baseUrl + "/rest/api/content?spaceKey=" + enc(spaceKey)
+                + "&type=page&status=current&expand=version,space&limit=200";
+        int pages = 0;
+        while (url != null) {
+            if (++pages > MAX_PAGES) {
+                throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
+            }
+            JsonNode root = getJson(url);
+            JsonNode results = root.path("results");
+            if (results.isArray()) {
+                for (JsonNode r : results) {
+                    all.add(toPageRef(r));
+                }
+            }
+            JsonNode next = root.path("_links").path("next");
+            url = (next.isTextual() && !next.asText().isBlank()) ? resolveNext(next.asText()) : null;
+        }
+        return all;
+    }
+
+    /**
+     * Получает содержимое отдельной страницы.
+     *
+     * @throws ConfluenceException с {@link #isNotFound() 404}, если страница отсутствует,
+     *                             или с другим HTTP-статусом при ошибке
+     */
+    public PageContent getPageContent(long id) {
+        String url = baseUrl + "/rest/api/content/" + id + "?expand=body.storage,version,space";
+        JsonNode root = getJson(url);
+        long pid = root.path("id").asLong(id);
+        String title = root.path("title").asText("");
+        String spaceKey = root.path("space").path("key").asText("");
+        int version = root.path("version").path("number").asInt(0);
+        String body = root.path("body").path("storage").path("value").asText("");
+        String pageUrl = resolveUrl(root.path("_links").path("webui").asText(""), pid);
+        return new PageContent(pid, title, spaceKey, pageUrl, version, body);
+    }
+
+    private PageRef toPageRef(JsonNode r) {
+        long id = r.path("id").asLong();
+        String title = r.path("title").asText("");
+        String spaceKey = r.path("space").path("key").asText("");
+        int version = r.path("version").path("number").asInt(0);
+        String url = resolveUrl(r.path("_links").path("webui").asText(""), id);
+        return new PageRef(id, title, spaceKey, version, url);
+    }
+
+    private String resolveUrl(String webui, long id) {
+        if (webui == null || webui.isBlank()) {
+            return baseUrl + "/pages/" + id;
+        }
+        if (webui.startsWith("http://") || webui.startsWith("https://")) {
+            return webui;
+        }
+        return baseUrl + (webui.startsWith("/") ? webui : "/" + webui);
+    }
+
+    private String resolveNext(String next) {
+        if (next.startsWith("http://") || next.startsWith("https://")) {
+            return next;
+        }
+        return baseUrl + (next.startsWith("/") ? next : "/" + next);
+    }
+
+    private JsonNode getJson(String url) {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(timeout)
+                .header("Authorization", "Bearer " + token)
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+        HttpResponse<String> response;
+        try {
+            response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ConfluenceException("Прерван запрос к Confluence: " + url, 0, e);
+        } catch (IOException e) {
+            throw new ConfluenceException("Ошибка сети при запросе к Confluence: " + url, 0, e);
+        }
+
+        int status = response.statusCode();
+        if (status < 200 || status >= 300) {
+            throw new ConfluenceException("Confluence вернул HTTP " + status + " для " + url, status);
+        }
+        try {
+            return mapper.readTree(response.body());
+        } catch (IOException e) {
+            throw new ConfluenceException("Не удалось разобрать JSON-ответ Confluence: " + url, status, e);
+        }
+    }
+
+    private static String enc(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public void close() {
+        try {
+            http.close();
+        } catch (RuntimeException ignored) {
+            // HttpClient может быть общим; закрытие не является критичным
+        }
+    }
+}

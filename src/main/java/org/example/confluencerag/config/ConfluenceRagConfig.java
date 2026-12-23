@@ -24,7 +24,7 @@ public final class ConfluenceRagConfig {
     /** Путь к локальному хранилищу индекса (по умолчанию {@code data/index.db}). */
     public static final String ENV_DB_PATH = "CONFLUENCE_RAG_DB_PATH";
 
-    private static final String DEFAULT_DB_PATH = "data/index.db";
+    public static final String DEFAULT_DB_PATH = "data/index.db";
 
     private final String baseUrl;
     private final String token;
@@ -39,7 +39,7 @@ public final class ConfluenceRagConfig {
      */
     public ConfluenceRagConfig(Map<String, String> env) {
         Objects.requireNonNull(env, "env");
-        this.baseUrl = require(env, ENV_BASE_URL);
+        this.baseUrl = normalizeBaseUrl(require(env, ENV_BASE_URL));
         this.token = require(env, ENV_TOKEN);
         this.spaceKey = require(env, ENV_SPACE_KEY);
         this.dbPath = env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH);
@@ -56,6 +56,15 @@ public final class ConfluenceRagConfig {
             throw new ConfigException("Обязательная переменная окружения не задана: " + name);
         }
         return value.trim();
+    }
+
+    /** Убирает завершающие {@code /} из базового URL. */
+    private static String normalizeBaseUrl(String url) {
+        String u = url;
+        while (u.endsWith("/")) {
+            u = u.substring(0, u.length() - 1);
+        }
+        return u;
     }
 
     public String getBaseUrl() {
