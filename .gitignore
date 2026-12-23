@@ -20,6 +20,9 @@ data/
 *.sqlite
 *.sqlite3
 
+# --- Локальное состояние инструментов ---
+.neo/
+
 # --- IntelliJ IDEA ---
 .idea/
 *.iml
