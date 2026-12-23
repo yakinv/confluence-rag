@@ -14,8 +14,9 @@ replay_pid*
 config/local.*
 secrets/
 
-# Батник запуска MCP-сервера с реальным токеном (шаблон — в репозитории)
+# Батники запуска с реальным токеном (шаблоны — в репозитории)
 /run-confluence-rag-mcp.bat
+/run-confluence-rag-sync.bat
 
 # Локальное хранилище индекса (SQLite и т.п.)
 data/
