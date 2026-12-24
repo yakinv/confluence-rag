@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -37,6 +38,11 @@ import org.example.confluencerag.storage.VectorStore;
  *   <li>При временной HTTP-ошибке или ошибке разбора — сохранить старый индекс и продолжить.</li>
  *   <li>После успешного получения полного списка удалить страницы, отсутствующие в нём.</li>
  * </ol>
+ *
+ * <p>Если задан непустой список корневых страниц, индексируются только эти
+ * страницы и их потомки (остальное пространство не затрагивается); страницы
+ * вне этого набора удаляются из индекса. Корневые страницы обязаны находиться
+ * в том же пространстве — иначе синхронизация прерывается с ошибкой.
  */
 public final class Synchronizer {
 
@@ -64,12 +70,29 @@ public final class Synchronizer {
     }
 
     public SyncReport sync(String spaceKey) {
+        return sync(spaceKey, List.of());
+    }
+
+    /**
+     * Синхронизирует индекс, ограничивая его корневыми страницами.
+     *
+     * @param spaceKey    ключ пространства
+     * @param rootPageIds ID корневых страниц; пустой список — всё пространство.
+     *                    Каждая корневая страница обязана находиться в {@code spaceKey},
+     *                    иначе бросается {@link ConfluenceException}
+     */
+    public SyncReport sync(String spaceKey, List<Long> rootPageIds) {
+        Objects.requireNonNull(rootPageIds, "rootPageIds");
         List<PageRef> remote;
-        try {
-            remote = client.listPages(spaceKey);
-        } catch (ConfluenceException e) {
-            LOG.log(Level.WARNING, "Не удалось получить полный список страниц: " + e.getMessage());
-            return SyncReport.listFailed(e.getMessage());
+        if (rootPageIds.isEmpty()) {
+            try {
+                remote = client.listPages(spaceKey);
+            } catch (ConfluenceException e) {
+                LOG.log(Level.WARNING, "Не удалось получить полный список страниц: " + e.getMessage());
+                return SyncReport.listFailed(e.getMessage());
+            }
+        } else {
+            remote = collectRootPages(spaceKey, rootPageIds);
         }
 
         Map<Long, Integer> existing = new HashMap<>();
@@ -148,6 +171,33 @@ public final class Synchronizer {
         }
 
         return new SyncReport(added, updated, unchanged, removed, failed, true, null);
+    }
+
+    /**
+     * Собирает корневые страницы и всех их потомков.
+     *
+     * @throws ConfluenceException если корневая страница не существует
+     *         или находится в другом пространстве
+     */
+    private List<PageRef> collectRootPages(String spaceKey, List<Long> rootPageIds) {
+        List<PageRef> refs = new ArrayList<>();
+        Set<Long> seen = new HashSet<>();
+        for (long rootId : rootPageIds) {
+            PageContent root = client.getPageContent(rootId);
+            if (!spaceKey.equalsIgnoreCase(root.spaceKey())) {
+                throw new ConfluenceException("Корневая страница " + rootId
+                        + " (" + root.title() + ") не находится в пространстве " + spaceKey, 0);
+            }
+            if (seen.add(rootId)) {
+                refs.add(new PageRef(rootId, root.title(), root.spaceKey(), root.version(), root.url()));
+            }
+            for (PageRef child : client.listDescendantPages(rootId)) {
+                if (seen.add(child.id())) {
+                    refs.add(child);
+                }
+            }
+        }
+        return refs;
     }
 
     /**

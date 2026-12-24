@@ -22,6 +22,7 @@ public final class FakeConfluence implements AutoCloseable {
     private final HttpServer server;
     private final Queue<String> listResponses = new ConcurrentLinkedQueue<>();
     private final Map<String, Object> content = new ConcurrentHashMap<>();
+    private final Map<String, Queue<String>> childResponses = new ConcurrentHashMap<>();
     private volatile String lastAuth;
     private volatile int listErrorStatus = 0;
     private final java.util.concurrent.atomic.AtomicInteger listRequests = new java.util.concurrent.atomic.AtomicInteger();
@@ -55,16 +56,23 @@ public final class FakeConfluence implements AutoCloseable {
                     }
                 }
             } else {
-                String id = path.substring("/rest/api/content/".length());
-                Object v = content.get(id);
-                if (v instanceof Integer i) {
-                    status = i;
-                    response = "{\"message\":\"error\"}";
-                } else if (v instanceof String s) {
-                    response = s;
+                String rest = path.substring("/rest/api/content/".length());
+                int childIdx = rest.indexOf("/child/page");
+                if (childIdx > 0) {
+                    // Список дочерних страниц: очередь заранее заданных ответов по ID родителя.
+                    Queue<String> q = childResponses.get(rest.substring(0, childIdx));
+                    response = (q == null || q.isEmpty()) ? "{\"results\":[]}" : q.poll();
                 } else {
-                    status = 404;
-                    response = "{\"message\":\"No content found with id\"}";
+                    Object v = content.get(rest);
+                    if (v instanceof Integer i) {
+                        status = i;
+                        response = "{\"message\":\"error\"}";
+                    } else if (v instanceof String s) {
+                        response = s;
+                    } else {
+                        status = 404;
+                        response = "{\"message\":\"No content found with id\"}";
+                    }
                 }
             }
             byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
@@ -84,6 +92,11 @@ public final class FakeConfluence implements AutoCloseable {
 
     public void enqueueList(String json) {
         listResponses.add(json);
+    }
+
+    /** Задает ответ на {@code GET /rest/api/content/{parentId}/child/page}. */
+    public void enqueueChildren(String parentId, String json) {
+        childResponses.computeIfAbsent(parentId, k -> new ConcurrentLinkedQueue<>()).add(json);
     }
 
     public void setContent(String id, String json) {

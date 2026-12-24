@@ -2,12 +2,15 @@ package org.example.confluencerag.sync;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.List;
 import org.example.confluencerag.chunk.ApproximateTokenCounter;
 import org.example.confluencerag.chunk.Chunker;
 import org.example.confluencerag.confluence.ConfluenceClient;
+import org.example.confluencerag.confluence.ConfluenceException;
 import org.example.confluencerag.confluence.FakeConfluence;
 import org.example.confluencerag.parse.Parser;
 import org.example.confluencerag.storage.SqliteStore;
@@ -206,6 +209,64 @@ class SynchronizerTest {
         assertEquals(1, report.added(), "страница добавлена один раз");
         assertEquals(1, store.existingPages().size(), "одна страница в индексе");
         assertEquals(1, fake.contentRequests(), "содержимое загружено один раз");
+    }
+
+    @Test
+    void indexesOnlyRootAndDescendants() {
+        fake.setContent("1", contentJson(1, "Корень", 1, "<p>корень</p>"));
+        fake.enqueueChildren("1", listJson(pageJson(2, "Дочка", 1), pageJson(3, "Дочка 2", 1)));
+        fake.setContent("2", contentJson(2, "Дочка", 1, "<p>первая дочка</p>"));
+        fake.setContent("3", contentJson(3, "Дочка 2", 1, "<p>вторая дочка</p>"));
+
+        SyncReport report = synchronizer.sync("SPC", List.of(1L));
+
+        assertTrue(report.listComplete());
+        assertEquals(3, report.added());
+        assertEquals(3, store.existingPages().size());
+        assertEquals(0, fake.listRequests(), "список всего пространства запрашиваться не должен");
+    }
+
+    @Test
+    void deletesPagesOutsideRootsOnNextSync() {
+        fake.setContent("1", contentJson(1, "Корень", 1, "<p>корень</p>"));
+        fake.enqueueChildren("1", listJson(pageJson(2, "Дочка", 1), pageJson(3, "Дочка 2", 1)));
+        fake.setContent("2", contentJson(2, "Дочка", 1, "<p>первая дочка</p>"));
+        fake.setContent("3", contentJson(3, "Дочка 2", 1, "<p>вторая дочка</p>"));
+        synchronizer.sync("SPC", List.of(1L));
+        assertEquals(3, store.existingPages().size());
+
+        // Теперь у корня только одна дочка — вторая удалена из индекса.
+        fake.enqueueChildren("1", listJson(pageJson(2, "Дочка", 1)));
+        SyncReport report = synchronizer.sync("SPC", List.of(1L));
+
+        assertEquals(1, report.removed());
+        assertEquals(2, store.existingPages().size());
+        assertEquals(0, store.search("вторая дочка", 10).size());
+    }
+
+    @Test
+    void rejectsRootFromOtherSpace() {
+        fake.setContent("1", """
+                {"id":"1","title":"Корень","space":{"key":"OTHER"},
+                 "version":{"number":1},"body":{"storage":{"value":"<p>текст</p>"}}}
+                """);
+
+        ConfluenceException e = assertThrows(ConfluenceException.class,
+                () -> synchronizer.sync("SPC", List.of(1L)));
+
+        assertTrue(e.getMessage().contains("SPC"));
+        assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
+    }
+
+    @Test
+    void rejectsMissingRoot() {
+        fake.setStatus("42", 404);
+
+        ConfluenceException e = assertThrows(ConfluenceException.class,
+                () -> synchronizer.sync("SPC", List.of(42L)));
+
+        assertTrue(e.isNotFound());
+        assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
     }
 
     @Test

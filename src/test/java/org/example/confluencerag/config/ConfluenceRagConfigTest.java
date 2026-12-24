@@ -2,8 +2,10 @@ package org.example.confluencerag.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +53,35 @@ class ConfluenceRagConfigTest {
     void rejectsMissingSpaceKey() {
         Map<String, String> env = validEnv();
         env.remove(ConfluenceRagConfig.ENV_SPACE_KEY);
+
+        assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env));
+    }
+
+    @Test
+    void emptyRootPagesByDefault() {
+        assertTrue(new ConfluenceRagConfig(validEnv()).getRootPageIds().isEmpty());
+    }
+
+    @Test
+    void parsesRootPageIds() {
+        Map<String, String> env = validEnv();
+        env.put(ConfluenceRagConfig.ENV_ROOT_PAGES, "101, 202 ,303");
+
+        assertEquals(List.of(101L, 202L, 303L), new ConfluenceRagConfig(env).getRootPageIds());
+    }
+
+    @Test
+    void blankRootPagesMeansWholeSpace() {
+        Map<String, String> env = validEnv();
+        env.put(ConfluenceRagConfig.ENV_ROOT_PAGES, "  ");
+
+        assertTrue(new ConfluenceRagConfig(env).getRootPageIds().isEmpty());
+    }
+
+    @Test
+    void rejectsInvalidRootPageId() {
+        Map<String, String> env = validEnv();
+        env.put(ConfluenceRagConfig.ENV_ROOT_PAGES, "101,abc");
 
         assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env));
     }

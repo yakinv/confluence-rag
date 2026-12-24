@@ -71,6 +71,7 @@ confluence-rag/
 | `CONFLUENCE_RAG_DB_PATH` | нет | Путь к локальному хранилищу индекса (по умолчанию `data/index.db`) |
 | `CONFLUENCE_RAG_MODEL_DIR` | нет | Путь к каталогу с моделью embeddings (по умолчанию `models/multilingual-e5-small-int8`) |
 | `CONFLUENCE_RAG_SQLITE_VEC_DLL` | нет | Путь к DLL sqlite-vec (по умолчанию `models/sqlite-vec/vec0.dll`) |
+| `CONFLUENCE_RAG_ROOT_PAGES` | нет | ID корневых страниц для индексации через запятую (например `12345,67890`). Пустой список — индексируется всё пространство. Корневые страницы обязаны находиться в том же пространстве, иначе синхронизация прерывается с ошибкой |
 
 Команды `search`, `vector-search`, `hybrid-search` и `mcp` используют только локальные данные — токен и URL не требуются.
 
@@ -115,6 +116,9 @@ mvn package
 export CONFLUENCE_BASE_URL=https://confluence.example.com
 export CONFLUENCE_TOKEN=<personal-access-token>
 export CONFLUENCE_DOCUMENTATION_SPACE_KEY=SPC
+# Необязательно: индексировать только указанные корневые страницы и их потомков
+# (например, только раздел инструкций поддержки). Без переменной — всё пространство.
+# export CONFLUENCE_RAG_ROOT_PAGES=12345,67890
 java -jar target/confluence-rag-0.1.0-SNAPSHOT.jar sync
 
 # Полнотекстовый поиск по локальному индексу

@@ -128,6 +128,38 @@ class ConfluenceClientTest {
     }
 
     @Test
+    void listsDescendantsRecursively() {
+        fake.enqueueChildren("1", """
+                {"results":[
+                  {"id":"2","title":"Дочка 1","version":{"number":1},"space":{"key":"SPC"}},
+                  {"id":"3","title":"Дочка 2","version":{"number":1},"space":{"key":"SPC"}}
+                ]}
+                """);
+        fake.enqueueChildren("2", """
+                {"results":[{"id":"4","title":"Внучка","version":{"number":1},"space":{"key":"SPC"}}]}
+                """);
+
+        List<PageRef> descendants = client.listDescendantPages(1L);
+
+        assertEquals(List.of(2L, 3L, 4L), descendants.stream().map(PageRef::id).toList());
+    }
+
+    @Test
+    void followsChildPaginationViaNextLink() {
+        fake.enqueueChildren("10", """
+                {"results":[{"id":"20","title":"A","version":{"number":1},"space":{"key":"SPC"}}],
+                 "_links":{"next":"/rest/api/content/10/child/page?limit=200&start=200"}}
+                """);
+        fake.enqueueChildren("10", """
+                {"results":[{"id":"21","title":"B","version":{"number":1},"space":{"key":"SPC"}}]}
+                """);
+
+        List<PageRef> descendants = client.listDescendantPages(10L);
+
+        assertEquals(List.of(20L, 21L), descendants.stream().map(PageRef::id).toList());
+    }
+
+    @Test
     void sendsTokenInAuthorizationHeaderAndKeepsItOutOfErrors() {
         fake.setContent("1", """
                 {"id":"1","title":"t","space":{"key":"SPC"},"version":{"number":1},

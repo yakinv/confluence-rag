@@ -10,9 +10,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Клиент Confluence Data Center 8.2.3 на JDK HttpClient.
@@ -75,6 +79,51 @@ public final class ConfluenceClient implements AutoCloseable {
         List<PageRef> all = new ArrayList<>();
         String url = baseUrl + "/rest/api/content?spaceKey=" + enc(spaceKey)
                 + "&type=page&status=current&expand=version,space&limit=200";
+        int pages = 0;
+        while (url != null) {
+            if (++pages > MAX_PAGES) {
+                throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
+            }
+            JsonNode root = getJson(url);
+            JsonNode results = root.path("results");
+            if (results.isArray()) {
+                for (JsonNode r : results) {
+                    all.add(toPageRef(r));
+                }
+            }
+            JsonNode next = root.path("_links").path("next");
+            url = (next.isTextual() && !next.asText().isBlank()) ? resolveNext(next.asText()) : null;
+        }
+        return all;
+    }
+
+    /**
+     * Рекурсивно получает все потомки указанной страницы (включая вложенные
+     * поддерева) через {@code GET /rest/api/content/{id}/child/page} с пагинацией.
+     * Сама корневая страница в результат не входит.
+     *
+     * @throws ConfluenceException если любой запрос списка дочерних страниц завершился ошибкой
+     */
+    public List<PageRef> listDescendantPages(long rootId) {
+        List<PageRef> result = new ArrayList<>();
+        Set<Long> visited = new HashSet<>();
+        Deque<Long> queue = new ArrayDeque<>();
+        queue.add(rootId);
+        while (!queue.isEmpty()) {
+            long id = queue.poll();
+            for (PageRef child : listChildPages(id)) {
+                if (visited.add(child.id())) {
+                    result.add(child);
+                    queue.add(child.id());
+                }
+            }
+        }
+        return result;
+    }
+
+    private List<PageRef> listChildPages(long parentId) {
+        List<PageRef> all = new ArrayList<>();
+        String url = baseUrl + "/rest/api/content/" + parentId + "/child/page?limit=200";
         int pages = 0;
         while (url != null) {
             if (++pages > MAX_PAGES) {

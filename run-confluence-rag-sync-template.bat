@@ -77,6 +77,11 @@ rem set "CONFLUENCE_RAG_MODEL_DIR=models/multilingual-e5-small-int8"
 rem Путь к DLL sqlite-vec (по умолчанию models/sqlite-vec/vec0.dll).
 rem set "CONFLUENCE_RAG_SQLITE_VEC_DLL=models/sqlite-vec/vec0.dll"
 
+rem ID корневых страниц для индексации через запятую (НЕОБЯЗАТЕЛЬНО).
+rem Пустой список — индексируется всё пространство.
+rem Корневые страницы обязаны быть в том же пространстве.
+rem set "CONFLUENCE_RAG_ROOT_PAGES=12345,67890"
+
 rem ------------------------------------------------------------
 rem 3. Запуск синхронизации
 rem ------------------------------------------------------------

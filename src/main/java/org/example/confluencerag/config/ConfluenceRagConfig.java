@@ -1,5 +1,7 @@
 package org.example.confluencerag.config;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -27,6 +29,12 @@ public final class ConfluenceRagConfig {
     public static final String ENV_MODEL_DIR = "CONFLUENCE_RAG_MODEL_DIR";
     /** Путь к DLL sqlite-vec (по умолчанию {@code models/sqlite-vec/vec0.dll}). */
     public static final String ENV_SQLITE_VEC_DLL = "CONFLUENCE_RAG_SQLITE_VEC_DLL";
+    /**
+     * Список ID корневых страниц для индексации (через запятую).
+     * Пустой или не заданный список — индексируется всё пространство.
+     * Корневые страницы обязаны находиться в том же пространстве.
+     */
+    public static final String ENV_ROOT_PAGES = "CONFLUENCE_RAG_ROOT_PAGES";
 
     public static final String DEFAULT_DB_PATH = "data/index.db";
     public static final String DEFAULT_MODEL_DIR = "models/multilingual-e5-small-int8";
@@ -38,6 +46,7 @@ public final class ConfluenceRagConfig {
     private final String dbPath;
     private final String modelDir;
     private final String sqliteVecDll;
+    private final List<Long> rootPageIds;
 
     /**
      * Создаёт конфигурацию из произвольного набора переменных окружения.
@@ -53,6 +62,7 @@ public final class ConfluenceRagConfig {
         this.dbPath = env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH);
         this.modelDir = env.getOrDefault(ENV_MODEL_DIR, DEFAULT_MODEL_DIR);
         this.sqliteVecDll = env.getOrDefault(ENV_SQLITE_VEC_DLL, DEFAULT_SQLITE_VEC_DLL);
+        this.rootPageIds = parseRootPageIds(env.get(ENV_ROOT_PAGES));
     }
 
     /** Создаёт конфигурацию из реального окружения процесса. */
@@ -99,6 +109,35 @@ public final class ConfluenceRagConfig {
 
     public String getSqliteVecDll() {
         return sqliteVecDll;
+    }
+
+    /**
+     * ID корневых страниц для индексации; пустой список означает
+     * индексацию всего пространства.
+     */
+    public List<Long> getRootPageIds() {
+        return rootPageIds;
+    }
+
+    /** Разбирает список ID страниц через запятую; пустая строка — пустой список. */
+    private static List<Long> parseRootPageIds(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<Long> ids = new ArrayList<>();
+        for (String part : raw.split(",")) {
+            String id = part.trim();
+            if (id.isEmpty()) {
+                continue;
+            }
+            try {
+                ids.add(Long.parseLong(id));
+            } catch (NumberFormatException e) {
+                throw new ConfigException("Некорректный ID корневой страницы в "
+                        + ENV_ROOT_PAGES + ": " + id);
+            }
+        }
+        return List.copyOf(ids);
     }
 
     /** Ошибка конфигурации: отсутствует или некорректен обязательный параметр. */

@@ -91,7 +91,7 @@ public final class Main {
             Synchronizer synchronizer = new Synchronizer(
                     client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                     embeddingService, vectorStore);
-            SyncReport report = synchronizer.sync(config.getSpaceKey());
+            SyncReport report = synchronizer.sync(config.getSpaceKey(), config.getRootPageIds());
             System.out.println("Синхронизация завершена:");
             System.out.println("  список получен полностью: " + report.listComplete());
             System.out.println("  добавлено: " + report.added());
