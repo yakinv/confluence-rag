@@ -1,7 +1,5 @@
 package org.example.confluencerag.mcp;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpSyncServer;
@@ -17,6 +15,8 @@ import org.example.confluencerag.search.HybridSearchService;
 import org.example.confluencerag.storage.SearchResult;
 import org.example.confluencerag.storage.SqliteStore;
 import org.example.confluencerag.storage.VectorStore;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -27,6 +27,10 @@ import java.util.Map;
  *
  * <p>Сервер принимает MCP-запросы через stdin и отправляет ответы через stdout.
  * Диагностические сообщения выводятся только в stderr.
+ *
+ * <p>Валидация аргументов инструментов выполняется стандартным механизмом MCP SDK
+ * ({@code DefaultJsonSchemaValidator} на базе Jackson 3 и networknt JSON Schema Validator):
+ * некорректные аргументы отклоняются до вызова обработчика.
  */
 public final class McpServerRunner {
 
@@ -59,29 +63,35 @@ public final class McpServerRunner {
         EmbeddingService embeddingService = components.embeddingService();
         boolean hybridAvailable = components.hybridAvailable();
 
-        // Создаём MCP-сервер с кастомным JSON mapper на основе Jackson 2.x
+        // Транспорт использует стандартный JSON-маппер SDK (Jackson 3).
         StdioServerTransportProvider transportProvider =
-                new StdioServerTransportProvider(new Jackson2McpJsonMapper());
+                new StdioServerTransportProvider(McpJsonDefaults.getMapper());
 
-        // Определяем input schema для инструмента
+        // Input schema: query — обязательная непустая строка; limit — опциональное
+        // целое число 1..20; неизвестные свойства отклоняются.
+        // Валидация выполняется SDK (DefaultJsonSchemaValidator) до вызова обработчика.
         String inputSchemaJson = """
                 {
                   "type": "object",
                   "properties": {
                     "query": {
                       "type": "string",
+                      "minLength": 1,
                       "description": "Поисковый вопрос"
                     },
                     "limit": {
                       "type": "integer",
+                      "minimum": 1,
+                      "maximum": 20,
                       "description": "Количество результатов (по умолчанию 10, максимум 20)"
                     }
                   },
-                  "required": ["query"]
+                  "required": ["query"],
+                  "additionalProperties": false
                 }
                 """;
-        
-        ObjectMapper mapper = new ObjectMapper();
+
+        JsonMapper mapper = JsonMapper.shared();
         Map<String, Object> inputSchema;
         try {
             inputSchema = mapper.readValue(inputSchemaJson, new TypeReference<>() {});
@@ -126,44 +136,98 @@ public final class McpServerRunner {
     /**
      * Создаёт компоненты поиска.
      *
-     * <p>Если доступны модель embeddings и sqlite-vec — гибридный поиск (FTS5 + векторный).
-     * Если нет — только полнотекстовый поиск (FTS5). База данных обязательна.
+     * <p>Три состояния:
+     * <ul>
+     *   <li><b>Гибридный поиск</b> — модели и DLL загружены успешно (FTS5 + векторный).</li>
+     *   <li><b>FTS5 (модели отсутствуют)</b> — файлы моделей не найдены; обычный
+     *       полнотекстовый поиск, без предупреждений об ошибке.</li>
+     *   <li><b>FTS5 (ошибка модели)</b> — файлы моделей есть, но загрузка упала;
+     *       полнотекстовый поиск с явным предупреждением и диагностикой в stderr.</li>
+     * </ul>
+     *
+     * <p>Критические ошибки хранилища (SQLite, sqlite-vec, повреждение БД) не маскируются
+     * как fallback модели: сервер возвращается с {@code store == null}, и ошибка
+     * возвращается при вызове {@code search_documentation}.
+     *
+     * <p>Отсутствие базы данных не блокирует запуск сервера: {@code initialize} и
+     * {@code tools/list} остаются доступными, а ошибка возвращается при вызове
+     * {@code search_documentation}.
      */
     static SearchComponents createSearchComponents(ConfluenceRagConfig config) {
         Path dbPath = Path.of(config.getDbPath());
         if (!dbPath.toFile().exists()) {
-            System.err.println("Ошибка: база данных не найдена: " + dbPath);
-            System.err.println("Сначала выполните: java -jar confluence-rag.jar sync");
-            throw new IllegalStateException("Database not found: " + dbPath);
+            System.err.println("База данных не найдена: " + dbPath);
+            System.err.println("Поиск будет недоступен до выполнения: java -jar confluence-rag.jar sync");
+            return new SearchComponents(null, null, null, false);
         }
 
         Path modelPath = Path.of(config.getModelDir(), "model_int8.onnx");
         Path tokenizerPath = Path.of(config.getModelDir(), "tokenizer.json");
         Path dllPath = Path.of(config.getSqliteVecDll());
 
-        boolean hybridAvailable = modelPath.toFile().exists()
-                && tokenizerPath.toFile().exists()
-                && dllPath.toFile().exists();
+        boolean modelFilesPresent = modelPath.toFile().exists() && tokenizerPath.toFile().exists();
+        boolean dllPresent = dllPath.toFile().exists();
+        boolean hybridPossible = modelFilesPresent && dllPresent;
 
-        if (hybridAvailable) {
-            SqliteStore store = new SqliteStore(config.getDbPath(), config.getSqliteVecDll());
-            int dimension = 384; // multilingual-e5-small имеет размерность 384
-            store.createVectorSchema(dimension);
-            VectorStore vectorStore = new VectorStore(store.getConnection(), dimension);
+        if (hybridPossible) {
+            // Шаг 1: загрузка модели. Ошибка здесь — это ошибка модели (FTS5 fallback).
             EmbeddingService embeddingService;
             try {
                 embeddingService = EmbeddingService.load(modelPath, tokenizerPath);
             } catch (Exception e) {
-                System.err.println("Ошибка загрузки модели: " + e.getMessage());
-                throw new IllegalStateException("Failed to load embedding model", e);
+                System.err.println("ПРЕДУПРЕЖДЕНИЕ: не удалось загрузить модель embeddings: " + e.getMessage());
+                e.printStackTrace(System.err);
+                System.err.println("MCP-сервер работает в режиме полнотекстового поиска (FTS5).");
+                return openFtsStore(config);
             }
-            HybridSearchService hybridSearch = new HybridSearchService(store, vectorStore, embeddingService);
-            return new SearchComponents(store, hybridSearch, embeddingService, true);
+
+            // Шаг 2: настройка векторного хранилища. Ошибка здесь — это ошибка хранилища.
+            SqliteStore hybridStore = null;
+            try {
+                hybridStore = new SqliteStore(config.getDbPath(), config.getSqliteVecDll());
+                int dimension = embeddingService.getEmbeddingDimension();
+                hybridStore.createVectorSchema(dimension);
+                VectorStore vectorStore = new VectorStore(hybridStore.getConnection(), dimension);
+                HybridSearchService hybridSearch = new HybridSearchService(hybridStore, vectorStore, embeddingService);
+                System.err.println("MCP-сервер работает в режиме гибридного поиска (FTS5 + векторный).");
+                return new SearchComponents(hybridStore, hybridSearch, embeddingService, true);
+            } catch (Exception e) {
+                System.err.println("Критическая ошибка хранилища при настройке векторного поиска: " + e.getMessage());
+                e.printStackTrace(System.err);
+                closeQuietly(embeddingService);
+                closeQuietly(hybridStore);
+                return new SearchComponents(null, null, null, false);
+            }
         }
 
-        System.err.println("Модели embeddings не найдены — MCP-сервер работает в режиме полнотекстового поиска (FTS5).");
-        SqliteStore store = new SqliteStore(config.getDbPath());
-        return new SearchComponents(store, null, null, false);
+        // Гибридный поиск невозможен (модели или DLL отсутствуют) — обычный FTS5.
+        System.err.println("MCP-сервер работает в режиме полнотекстового поиска (FTS5).");
+        if (!modelFilesPresent) {
+            System.err.println("Модели embeddings не найдены — векторный поиск недоступен.");
+        }
+        return openFtsStore(config);
+    }
+
+    /** Открывает FTS5-хранилище; при ошибке хранилища возвращает {@code store == null}. */
+    private static SearchComponents openFtsStore(ConfluenceRagConfig config) {
+        try {
+            SqliteStore store = new SqliteStore(config.getDbPath());
+            return new SearchComponents(store, null, null, false);
+        } catch (Exception e) {
+            System.err.println("Критическая ошибка хранилища: не удалось открыть базу данных: " + e.getMessage());
+            e.printStackTrace(System.err);
+            return new SearchComponents(null, null, null, false);
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (Exception ignored) {
+                // не критично при закрытии
+            }
+        }
     }
 
     /** Компоненты поиска: хранилище, гибридный поиск (если доступен) и режим. */
@@ -172,11 +236,19 @@ public final class McpServerRunner {
 
     static CallToolResult handleSearch(SqliteStore store, HybridSearchService hybridSearch,
                                        boolean hybridAvailable, Map<String, Object> args) {
-        // Валидация параметров
-        String query = (String) args.get("query");
-        if (query == null || query.isBlank()) {
+        if (store == null) {
             return CallToolResult.builder()
-                    .content(List.of(new TextContent("Ошибка: query не может быть пустым")))
+                    .content(List.of(new TextContent("Ошибка: база данных не найдена. Сначала выполните sync.")))
+                    .isError(true)
+                    .build();
+        }
+
+        // Валидация аргументов выполняется SDK (DefaultJsonSchemaValidator) до вызова
+        // обработчика. Ниже — защитные проверки на случай отключённой валидации.
+        Object queryValue = args.get("query");
+        if (!(queryValue instanceof String query) || query.isBlank()) {
+            return CallToolResult.builder()
+                    .content(List.of(new TextContent("Ошибка: query должен быть непустой строкой")))
                     .isError(true)
                     .build();
         }
@@ -184,17 +256,18 @@ public final class McpServerRunner {
         int limit = DEFAULT_LIMIT;
         if (args.containsKey("limit")) {
             Object limitObj = args.get("limit");
-            if (limitObj instanceof Number) {
-                limit = ((Number) limitObj).intValue();
-            }
-            if (limit <= 0) {
+            if (!(limitObj instanceof Number n) || n.doubleValue() != Math.rint(n.doubleValue())) {
                 return CallToolResult.builder()
-                        .content(List.of(new TextContent("Ошибка: limit должен быть положительным")))
+                        .content(List.of(new TextContent("Ошибка: limit должен быть целым числом от 1 до 20")))
                         .isError(true)
                         .build();
             }
-            if (limit > MAX_LIMIT) {
-                limit = MAX_LIMIT;
+            limit = n.intValue();
+            if (limit < 1 || limit > MAX_LIMIT) {
+                return CallToolResult.builder()
+                        .content(List.of(new TextContent("Ошибка: limit должен быть целым числом от 1 до 20")))
+                        .isError(true)
+                        .build();
             }
         }
 
@@ -274,10 +347,8 @@ public final class McpServerRunner {
     public void close() {
         System.err.println("Закрытие MCP-сервера...");
         server.close();
-        if (embeddingService != null) {
-            embeddingService.close();
-        }
-        store.close();
+        closeQuietly(embeddingService);
+        closeQuietly(store);
         System.err.println("MCP-сервер закрыт.");
     }
 

@@ -257,7 +257,9 @@ public final class Main {
     }
 
     private static void runMcpServer() {
-        ConfluenceRagConfig config = ConfluenceRagConfig.fromEnvironment();
+        // Переменные подключения к Confluence не обязательны: они нужны только для sync.
+        // Сервер должен запускаться и отвечать на initialize/tools/list без них.
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(System.getenv());
         
         try {
             McpServerRunner server = McpServerRunner.start(config);

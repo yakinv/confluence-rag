@@ -5,10 +5,12 @@ import org.example.confluencerag.storage.SearchResult;
 import org.example.confluencerag.storage.SqliteStore;
 import org.example.confluencerag.storage.VectorStore;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -35,6 +37,11 @@ class HybridSearchServiceTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        Assumptions.assumeTrue(Files.exists(Path.of("models/multilingual-e5-small-int8/model_int8.onnx"))
+                        && Files.exists(Path.of("models/multilingual-e5-small-int8/tokenizer.json"))
+                        && Files.exists(Path.of(DLL_PATH)),
+                "Локальные модели и sqlite-vec не найдены — тест пропускается");
+
         String dbPath = tempDir.resolve("test.db").toString();
         store = new SqliteStore(dbPath, DLL_PATH);
         store.createVectorSchema(DIMENSION);
@@ -53,7 +60,9 @@ class HybridSearchServiceTest {
 
     @AfterEach
     void tearDown() {
-        store.close();
+        if (store != null) {
+            store.close();
+        }
         if (embeddingService != null) {
             embeddingService.close();
         }

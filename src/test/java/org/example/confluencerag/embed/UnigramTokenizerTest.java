@@ -1,5 +1,6 @@
 package org.example.confluencerag.embed;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -22,9 +23,8 @@ class UnigramTokenizerTest {
     @BeforeAll
     static void setup() throws IOException {
         Path tokenizerPath = Path.of("models/multilingual-e5-small-int8/tokenizer.json");
-        if (!Files.exists(tokenizerPath)) {
-            throw new IOException("Tokenizer file not found: " + tokenizerPath);
-        }
+        Assumptions.assumeTrue(Files.exists(tokenizerPath),
+                "Tokenizer file not found: " + tokenizerPath);
         tokenizer = UnigramTokenizer.load(tokenizerPath);
     }
 

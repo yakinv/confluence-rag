@@ -1,7 +1,7 @@
 package org.example.confluencerag.embed;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -42,7 +42,7 @@ public class UnigramTokenizer {
     }
 
     public static UnigramTokenizer load(Path tokenizerJsonPath) throws IOException {
-        ObjectMapper mapper = new ObjectMapper();
+        JsonMapper mapper = JsonMapper.shared();
         JsonNode root = mapper.readTree(Files.readAllBytes(tokenizerJsonPath));
 
         JsonNode model = root.get("model");

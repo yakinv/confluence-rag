@@ -1,8 +1,11 @@
 package org.example.confluencerag.search;
 
 import org.example.confluencerag.storage.SqliteStore;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -16,6 +19,9 @@ class ChunkContentCheckTest {
 
     @Test
     void checkChunkContent() throws Exception {
+        Assumptions.assumeTrue(Files.exists(Path.of(DLL_PATH)) && Files.exists(Path.of("data/index.db")),
+                "Локальная БД или sqlite-vec не найдены — тест пропускается");
+
         String dbPath = "data/index.db";
         
         try (SqliteStore store = new SqliteStore(dbPath, DLL_PATH)) {

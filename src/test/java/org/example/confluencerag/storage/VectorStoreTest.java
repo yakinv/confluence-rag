@@ -1,9 +1,11 @@
 package org.example.confluencerag.storage;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -28,6 +30,9 @@ class VectorStoreTest {
 
     @BeforeEach
     void setup() {
+        Assumptions.assumeTrue(Files.exists(Path.of(DLL_PATH)),
+                "DLL sqlite-vec не найдена — тест пропускается");
+
         // Используем уникальную БД для каждого теста
         dbPath = tempDir.resolve("test-vec-" + System.nanoTime() + ".db").toString();
         // Создаём необходимые таблицы для JOIN в KNN-поиске

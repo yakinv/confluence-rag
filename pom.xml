@@ -38,17 +38,11 @@
             <version>3.46.1.0</version>
         </dependency>
 
-        <!-- Разбор JSON-ответов Confluence REST API -->
+        <!-- Разбор JSON-ответов Confluence REST API и сериализация MCP (Jackson 3, единый с MCP SDK) -->
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.17.2</version>
-        </dependency>
-        <!-- Jackson annotations для совместимости с MCP SDK -->
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-annotations</artifactId>
-            <version>2.17.2</version>
+            <version>3.1.9</version>
         </dependency>
         <!-- Подавляет предупреждение SLF4J (транзитивная зависимость sqlite-jdbc) в выводе CLI. -->
         <dependency>

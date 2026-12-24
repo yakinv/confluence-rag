@@ -4,8 +4,10 @@ import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.storage.SearchResult;
 import org.example.confluencerag.storage.SqliteStore;
 import org.example.confluencerag.storage.VectorStore;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -19,6 +21,11 @@ class HybridSearchQualityCheckTest {
 
     @Test
     void detailedQualityCheck() throws Exception {
+        Assumptions.assumeTrue(Files.exists(Path.of("models/multilingual-e5-small-int8/model_int8.onnx"))
+                        && Files.exists(Path.of(DLL_PATH))
+                        && Files.exists(Path.of("data/index.db")),
+                "Локальные модели, sqlite-vec или БД не найдены — тест пропускается");
+
         String dbPath = "data/index.db";
         
         try (SqliteStore store = new SqliteStore(dbPath, DLL_PATH)) {

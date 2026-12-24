@@ -1,7 +1,8 @@
 package org.example.confluencerag.confluence;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -37,7 +38,7 @@ public final class ConfluenceClient implements AutoCloseable {
     private final String token;
     private final HttpClient http;
     private final Duration timeout;
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final JsonMapper mapper = JsonMapper.shared();
 
     /** Создаёт клиент с параметрами по умолчанию. */
     public ConfluenceClient(String baseUrl, String token) {
@@ -210,7 +211,7 @@ public final class ConfluenceClient implements AutoCloseable {
         }
         try {
             return mapper.readTree(response.body());
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new ConfluenceException("Не удалось разобрать JSON-ответ Confluence: " + url, status, e);
         }
     }

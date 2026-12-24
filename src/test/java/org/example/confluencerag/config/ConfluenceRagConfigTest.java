@@ -101,4 +101,25 @@ class ConfluenceRagConfigTest {
 
         assertEquals("https://confluence.example.com", new ConfluenceRagConfig(env).getBaseUrl());
     }
+
+    @Test
+    void forLocalSearchDoesNotRequireConfluenceVariables() {
+        // MCP-сервер и локальный поиск не требуют подключения к Confluence.
+        Map<String, String> env = new HashMap<>();
+        env.put(ConfluenceRagConfig.ENV_DB_PATH, "custom/index.db");
+
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(env);
+
+        assertEquals("custom/index.db", config.getDbPath());
+        assertEquals(ConfluenceRagConfig.DEFAULT_MODEL_DIR, config.getModelDir());
+        assertEquals(ConfluenceRagConfig.DEFAULT_SQLITE_VEC_DLL, config.getSqliteVecDll());
+    }
+
+    @Test
+    void forLocalSearchWorksWithEmptyEnv() {
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(new HashMap<>());
+
+        assertEquals(ConfluenceRagConfig.DEFAULT_DB_PATH, config.getDbPath());
+        assertTrue(config.getRootPageIds().isEmpty());
+    }
 }

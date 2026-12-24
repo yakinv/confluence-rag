@@ -9,10 +9,12 @@ import org.example.confluencerag.parse.Parser;
 import org.example.confluencerag.storage.SqliteStore;
 import org.example.confluencerag.storage.VectorStore;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -45,6 +47,11 @@ class SynchronizerRollbackTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        Assumptions.assumeTrue(Files.exists(Path.of("models/multilingual-e5-small-int8/model_int8.onnx"))
+                        && Files.exists(Path.of("models/multilingual-e5-small-int8/tokenizer.json"))
+                        && Files.exists(Path.of(DLL_PATH)),
+                "Локальные модели и sqlite-vec не найдены — тест пропускается");
+
         fake = new FakeConfluence();
         client = new ConfluenceClient(fake.baseUrl(), "token");
         
@@ -61,12 +68,18 @@ class SynchronizerRollbackTest {
 
     @AfterEach
     void tearDown() {
-        client.close();
-        store.close();
+        if (client != null) {
+            client.close();
+        }
+        if (store != null) {
+            store.close();
+        }
         if (embeddingService != null) {
             embeddingService.close();
         }
-        fake.close();
+        if (fake != null) {
+            fake.close();
+        }
     }
 
     private static String listJson(String... pages) {

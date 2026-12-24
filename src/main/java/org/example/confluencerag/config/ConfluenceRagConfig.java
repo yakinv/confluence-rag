@@ -65,6 +65,40 @@ public final class ConfluenceRagConfig {
         this.rootPageIds = parseRootPageIds(env.get(ENV_ROOT_PAGES));
     }
 
+    /**
+     * Создаёт конфигурацию для локального поиска и MCP-сервера.
+     *
+     * <p>Переменные подключения к Confluence не обязательны — они нужны только
+     * для {@code sync}. Это позволяет MCP-клиенту запустить сервер и получить
+     * список инструментов даже без настроек подключения к Confluence.
+     *
+     * @param env набор пар «имя переменной — значение»; не может быть {@code null}
+     */
+    public static ConfluenceRagConfig forLocalSearch(Map<String, String> env) {
+        Objects.requireNonNull(env, "env");
+        String baseUrl = optional(env, ENV_BASE_URL);
+        return new ConfluenceRagConfig(
+                baseUrl == null ? null : normalizeBaseUrl(baseUrl),
+                optional(env, ENV_TOKEN),
+                optional(env, ENV_SPACE_KEY),
+                env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH),
+                env.getOrDefault(ENV_MODEL_DIR, DEFAULT_MODEL_DIR),
+                env.getOrDefault(ENV_SQLITE_VEC_DLL, DEFAULT_SQLITE_VEC_DLL),
+                parseRootPageIds(env.get(ENV_ROOT_PAGES)));
+    }
+
+    private ConfluenceRagConfig(String baseUrl, String token, String spaceKey,
+                                String dbPath, String modelDir, String sqliteVecDll,
+                                List<Long> rootPageIds) {
+        this.baseUrl = baseUrl;
+        this.token = token;
+        this.spaceKey = spaceKey;
+        this.dbPath = dbPath;
+        this.modelDir = modelDir;
+        this.sqliteVecDll = sqliteVecDll;
+        this.rootPageIds = rootPageIds;
+    }
+
     /** Создаёт конфигурацию из реального окружения процесса. */
     public static ConfluenceRagConfig fromEnvironment() {
         return new ConfluenceRagConfig(System.getenv());
@@ -76,6 +110,12 @@ public final class ConfluenceRagConfig {
             throw new ConfigException("Обязательная переменная окружения не задана: " + name);
         }
         return value.trim();
+    }
+
+    /** Возвращает необязательное значение или {@code null}, если оно не задано. */
+    private static String optional(Map<String, String> env, String name) {
+        String value = env.get(name);
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     /** Убирает завершающие {@code /} из базового URL. */
