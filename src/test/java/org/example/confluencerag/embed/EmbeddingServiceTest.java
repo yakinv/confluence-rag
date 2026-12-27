@@ -159,4 +159,18 @@ class EmbeddingServiceTest {
             fail("Failed to load model: " + e.getMessage());
         }
     }
+
+    @Test
+    void inferenceFailureUsesEmbeddingException() {
+        try (EmbeddingService service = loadTestService()) {
+            service.close();
+
+            EmbeddingException error = assertThrows(EmbeddingException.class,
+                    () -> service.embedDocument("inference after session close"));
+
+            assertNotNull(error.getCause(), "исходная ошибка ONNX должна сохраняться как cause");
+        } catch (IOException e) {
+            fail("Failed to load model: " + e.getMessage());
+        }
+    }
 }

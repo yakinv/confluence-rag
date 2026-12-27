@@ -2,9 +2,12 @@ package org.example.confluencerag.confluence;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -78,6 +81,167 @@ class ConfluenceClientTest {
                 """);
 
         assertEquals(2, client.listPages("SPC").size());
+    }
+
+    @Test
+    void rejectsSuccessfulListResponseWithoutResults() {
+        fake.enqueueList("{\"_links\":{}}");
+
+        ConfluenceException error = assertThrows(ConfluenceException.class, () -> client.listPages("SPC"));
+
+        assertTrue(error.getMessage().contains("results"));
+    }
+
+    @Test
+    void rejectsSuccessfulListResponseWithNonArrayResults() {
+        fake.enqueueList("{\"results\":{\"id\":\"1\"}}");
+
+        ConfluenceException error = assertThrows(ConfluenceException.class, () -> client.listPages("SPC"));
+
+        assertTrue(error.getMessage().contains("results"));
+    }
+
+    @Test
+    void rejectsMalformedPageInsideResults() {
+        fake.enqueueList("{\"results\":[{\"id\":\"1\",\"title\":\"A\",\"version\":{\"number\":1}}]}");
+
+        ConfluenceException error = assertThrows(ConfluenceException.class, () -> client.listPages("SPC"));
+
+        assertTrue(error.getMessage().contains("space"));
+    }
+
+    @Test
+    void rejectsMalformedNextLinkInsteadOfTreatingItAsEndOfPagination() {
+        fake.enqueueList("{\"results\":[],\"_links\":{\"next\":17}}");
+
+        ConfluenceException error = assertThrows(ConfluenceException.class, () -> client.listPages("SPC"));
+
+        assertTrue(error.getMessage().contains("_links.next"));
+    }
+
+    @Test
+    void acceptsEmptyResultsArrayAsCompleteList() {
+        fake.enqueueList("{\"results\":[]}");
+
+        assertTrue(client.listPages("SPC").isEmpty());
+    }
+
+    @Test
+    void failsIfLaterPaginationPageCannotBeFetched() {
+        fake.enqueueListStatus(200);
+        fake.enqueueList("{\"results\":[],\"_links\":{\"next\":\"/rest/api/content?start=200\"}}");
+        fake.enqueueListStatus(500);
+
+        ConfluenceException error = assertThrows(ConfluenceException.class, () -> client.listPages("SPC"));
+
+        assertEquals(500, error.httpStatus());
+        assertEquals(2, fake.listRequests());
+    }
+
+    @Test
+    void allowsRelativePaginationLink() {
+        assertEquals(fake.baseUrl() + "/rest/api/content?start=200",
+                client.resolveNext("/rest/api/content?start=200"));
+    }
+
+    @Test
+    void allowsRelativePaginationLinkWithContextPath() {
+        String contextBaseUrl = fake.baseUrl() + "/confluence";
+        ConfluenceClient contextClient = new ConfluenceClient(contextBaseUrl, "secret-token-123");
+        try {
+            assertEquals(contextBaseUrl + "/rest/api/content?start=200",
+                    contextClient.resolveNext("/rest/api/content?start=200"));
+        } finally {
+            contextClient.close();
+        }
+    }
+
+    @Test
+    void rejectsPaginationLinkWithDifferentHostname() {
+        assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("http://evil.example/rest/api/content?start=200"));
+    }
+
+    @Test
+    void rejectsHostnameWithTrailingDot() {
+        int port = java.net.URI.create(fake.baseUrl()).getPort();
+        assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("http://127.0.0.1.:" + port + "/rest/api/content?start=200"));
+    }
+
+    @Test
+    void rejectedUntrustedUrlErrorDoesNotContainPat() {
+        ConfluenceException error = assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("http://secret-token-123@evil.example/rest/api/content"));
+
+        assertFalse(error.getMessage().contains("secret-token-123"));
+        assertFalse(error.getMessage().contains("Authorization"));
+        assertFalse(error.getMessage().contains("Bearer"));
+    }
+
+    @Test
+    void productionHttpClientUsesNeverRedirectPolicy() throws ReflectiveOperationException {
+        java.lang.reflect.Field httpField = ConfluenceClient.class.getDeclaredField("http");
+        httpField.setAccessible(true);
+        HttpClient productionClient = (HttpClient) httpField.get(client);
+
+        assertEquals(HttpClient.Redirect.NEVER, productionClient.followRedirects());
+    }
+
+    @Test
+    void rejectsPaginationLinkWithDifferentPort() {
+        int port = java.net.URI.create(fake.baseUrl()).getPort();
+        assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("http://127.0.0.1:" + (port + 1) + "/rest/api/content?start=200"));
+    }
+
+    @Test
+    void rejectsPaginationLinkThatChangesHttpsToHttp() {
+        ConfluenceClient.Origin httpsOrigin = new ConfluenceClient.Origin("https", "example.com", 443);
+        assertThrows(ConfluenceException.class,
+                () -> ConfluenceClient.resolveNext("https://example.com", httpsOrigin,
+                        "http://example.com/rest/api/content?start=200"));
+    }
+
+    @Test
+    void hostnameCaseDoesNotChangeOrigin() {
+        String baseUrl = fake.baseUrl().replace("127.0.0.1", "LOCALHOST");
+        ConfluenceClient localhostClient = new ConfluenceClient(baseUrl, "secret-token-123");
+        try {
+            assertEquals("http://localhost:" + java.net.URI.create(fake.baseUrl()).getPort()
+                            + "/rest/api/content?start=200",
+                    localhostClient.resolveNext("http://localhost:"
+                            + java.net.URI.create(fake.baseUrl()).getPort()
+                            + "/rest/api/content?start=200"));
+        } finally {
+            localhostClient.close();
+        }
+    }
+
+    @Test
+    void nonStandardHostnameCannotBypassOriginCheck() {
+        assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("http://127.0.0.1@evil.example/rest/api/content?start=200"));
+        assertThrows(ConfluenceException.class,
+                () -> client.resolveNext("//evil.example/rest/api/content?start=200"));
+    }
+
+    @Test
+    void redirectToAnotherOriginDoesNotForwardPat() throws Exception {
+        FakeConfluence redirected = new FakeConfluence();
+        try {
+            fake.setListRedirect(redirected.baseUrl() + "/rest/api/content");
+            redirected.enqueueList("{\"results\":[]}");
+            client.close();
+            client = new ConfluenceClient(fake.baseUrl(), "secret-token-123",
+                    HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build(),
+                    Duration.ofSeconds(2));
+
+            assertTrue(client.listPages("SPC").isEmpty());
+            assertNull(redirected.lastAuth());
+        } finally {
+            redirected.close();
+        }
     }
 
     @Test

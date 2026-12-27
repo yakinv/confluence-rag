@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import org.example.confluencerag.chunk.ApproximateTokenCounter;
 import org.example.confluencerag.chunk.Chunker;
 import org.example.confluencerag.config.ConfluenceRagConfig;
@@ -37,31 +38,47 @@ public final class Main {
 
     public static void main(String[] args) {
         useUtf8Output();
-        if (args.length == 0) {
-            printUsage();
-            return;
-        }
-        String command = args[0];
-        switch (command) {
-            case "sync" -> runSync();
-            case "search" -> runSearch(args);
-            case "vector-search" -> runVectorSearch(args);
-            case "hybrid-search" -> runHybridSearch(args);
-            case "mcp" -> runMcpServer();
-            case "help", "--help", "-h" -> printUsage();
-            default -> {
-                System.err.println("Неизвестная команда: " + command);
-                printUsage();
-            }
+        int exitCode = run(args, System.getenv());
+        if (exitCode != 0) {
+            System.exit(exitCode);
         }
     }
 
-    private static void runSync() {
-        ConfluenceRagConfig config = ConfluenceRagConfig.fromEnvironment();
-        
+    static int run(String[] args, Map<String, String> environment) {
+        if (args.length == 0) {
+            printUsage();
+            return 2;
+        }
+        String command = args[0];
+        try {
+            return switch (command) {
+                case "sync" -> runSync(environment);
+                case "search" -> runSearch(args, environment);
+                case "vector-search" -> runVectorSearch(args, environment);
+                case "hybrid-search" -> runHybridSearch(args, environment);
+                case "mcp" -> runMcpServer(environment);
+                case "help", "--help", "-h" -> {
+                    printUsage();
+                    yield 0;
+                }
+                default -> {
+                    System.err.println("Неизвестная команда: " + command);
+                    printUsage();
+                    yield 2;
+                }
+            };
+        } catch (Exception e) {
+            System.err.println("Ошибка выполнения команды: " + e.getMessage());
+            return 1;
+        }
+    }
+
+    private static int runSync(Map<String, String> environment) {
+        ConfluenceRagConfig config = new ConfluenceRagConfig(environment);
+
         // Загружаем модель embeddings
         EmbeddingService embeddingService = null;
-        
+
         try {
             Path modelPath = Path.of(config.getModelDir(), "model_int8.onnx");
             Path tokenizerPath = Path.of(config.getModelDir(), "tokenizer.json");
@@ -73,7 +90,7 @@ public final class Main {
             System.err.println("Синхронизация будет выполнена без векторного поиска.");
             embeddingService = null;
         }
-        
+
         // Определяем, нужен ли sqlite-vec
         String dllPath = embeddingService != null ? config.getSqliteVecDll() : null;
         
@@ -92,6 +109,10 @@ public final class Main {
                     client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                     embeddingService, vectorStore);
             SyncReport report = synchronizer.sync(config.getSpaceKey(), config.getRootPageIds());
+            if (!report.listComplete()) {
+                System.err.println("Синхронизация не завершена: " + report.error());
+                return 1;
+            }
             System.out.println("Синхронизация завершена:");
             System.out.println("  список получен полностью: " + report.listComplete());
             System.out.println("  добавлено: " + report.added());
@@ -102,13 +123,14 @@ public final class Main {
             if (vectorStore != null) {
                 System.out.println("  векторов в хранилище: " + vectorStore.count());
             }
+            return report.failed() == 0 ? 0 : 1;
         }
     }
 
-    private static void runSearch(String[] args) {
+    private static int runSearch(String[] args, Map<String, String> environment) {
         if (args.length < 2) {
             System.err.println("Укажите поисковый запрос: search \"запрос\" [limit]");
-            return;
+            return 2;
         }
         String query = args[1];
         int limit = 10;
@@ -117,36 +139,37 @@ public final class Main {
                 limit = Integer.parseInt(args[2]);
             } catch (NumberFormatException e) {
                 System.err.println("Некорректный limit: " + args[2]);
-                return;
+                return 2;
             }
         }
 
-        String dbPath = System.getenv(ConfluenceRagConfig.ENV_DB_PATH);
+        String dbPath = environment.get(ConfluenceRagConfig.ENV_DB_PATH);
         if (dbPath == null || dbPath.isBlank()) {
             dbPath = ConfluenceRagConfig.DEFAULT_DB_PATH;
         }
         if (!new java.io.File(dbPath).isFile()) {
             System.err.println("База данных не найдена: " + dbPath + " (выполните сначала sync)");
-            return;
+            return 1;
         }
 
         try (SqliteStore store = new SqliteStore(dbPath)) {
             List<SearchResult> results = store.search(query, limit);
             if (results.isEmpty()) {
                 System.out.println("Ничего не найдено по запросу: " + query);
-                return;
+                return 0;
             }
             for (SearchResult r : results) {
                 System.out.println("[" + r.position() + "] " + r.title() + " — " + r.url());
                 System.out.println("    " + r.text());
             }
         }
+        return 0;
     }
 
-    private static void runVectorSearch(String[] args) {
+    private static int runVectorSearch(String[] args, Map<String, String> environment) {
         if (args.length < 2) {
             System.err.println("Укажите поисковый запрос: vector-search \"запрос\" [limit]");
-            return;
+            return 2;
         }
         String query = args[1];
         int limit = 10;
@@ -155,16 +178,16 @@ public final class Main {
                 limit = Integer.parseInt(args[2]);
             } catch (NumberFormatException e) {
                 System.err.println("Некорректный limit: " + args[2]);
-                return;
+                return 2;
             }
         }
 
-        ConfluenceRagConfig config = ConfluenceRagConfig.fromEnvironment();
+        ConfluenceRagConfig config = new ConfluenceRagConfig(environment);
         String dbPath = config.getDbPath();
         
         if (!new java.io.File(dbPath).isFile()) {
             System.err.println("База данных не найдена: " + dbPath + " (выполните сначала sync)");
-            return;
+            return 1;
         }
 
         try {
@@ -182,7 +205,7 @@ public final class Main {
                 
                 if (results.isEmpty()) {
                     System.out.println("Ничего не найдено по запросу: " + query);
-                    return;
+                    return 0;
                 }
                 
                 for (VectorStore.VectorSearchResult r : results) {
@@ -191,15 +214,17 @@ public final class Main {
                     System.out.println("    " + r.text());
                 }
             }
+            return 0;
         } catch (Exception e) {
             System.err.println("Ошибка векторного поиска: " + e.getMessage());
+            return 1;
         }
     }
 
-    private static void runHybridSearch(String[] args) {
+    private static int runHybridSearch(String[] args, Map<String, String> environment) {
         if (args.length < 2) {
             System.err.println("Укажите поисковый запрос: hybrid-search \"запрос\" [limit]");
-            return;
+            return 2;
         }
         String query = args[1];
         int limit = 10;
@@ -208,16 +233,16 @@ public final class Main {
                 limit = Integer.parseInt(args[2]);
             } catch (NumberFormatException e) {
                 System.err.println("Некорректный limit: " + args[2]);
-                return;
+                return 2;
             }
         }
 
-        ConfluenceRagConfig config = ConfluenceRagConfig.fromEnvironment();
+        ConfluenceRagConfig config = new ConfluenceRagConfig(environment);
         String dbPath = config.getDbPath();
         
         if (!new java.io.File(dbPath).isFile()) {
             System.err.println("База данных не найдена: " + dbPath + " (выполните сначала sync)");
-            return;
+            return 1;
         }
 
         try {
@@ -235,7 +260,7 @@ public final class Main {
                 
                 if (results.isEmpty()) {
                     System.out.println("Ничего не найдено по запросу: " + query);
-                    return;
+                    return 0;
                 }
                 
                 for (int i = 0; i < results.size(); i++) {
@@ -251,15 +276,17 @@ public final class Main {
                     System.out.println("    " + r.text());
                 }
             }
+            return 0;
         } catch (Exception e) {
             System.err.println("Ошибка гибридного поиска: " + e.getMessage());
+            return 1;
         }
     }
 
-    private static void runMcpServer() {
+    private static int runMcpServer(Map<String, String> environment) {
         // Переменные подключения к Confluence не обязательны: они нужны только для sync.
         // Сервер должен запускаться и отвечать на initialize/tools/list без них.
-        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(System.getenv());
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(environment);
         
         try {
             McpServerRunner server = McpServerRunner.start(config);
@@ -272,9 +299,10 @@ public final class Main {
             
             // Ожидаем завершения
             server.awaitTermination();
+            return 0;
         } catch (Exception e) {
             System.err.println("Ошибка запуска MCP-сервера: " + e.getMessage());
-            System.exit(1);
+            return 1;
         }
     }
 

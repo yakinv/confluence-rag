@@ -155,7 +155,7 @@ public final class EmbeddingService implements AutoCloseable {
                 return normalized;
             }
         } catch (Exception e) {
-            throw new RuntimeException("Failed to compute embedding", e);
+            throw new EmbeddingException("Не удалось вычислить embedding", e);
         }
     }
 

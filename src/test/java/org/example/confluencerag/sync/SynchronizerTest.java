@@ -2,7 +2,7 @@ package org.example.confluencerag.sync;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -10,7 +10,6 @@ import java.util.List;
 import org.example.confluencerag.chunk.ApproximateTokenCounter;
 import org.example.confluencerag.chunk.Chunker;
 import org.example.confluencerag.confluence.ConfluenceClient;
-import org.example.confluencerag.confluence.ConfluenceException;
 import org.example.confluencerag.confluence.FakeConfluence;
 import org.example.confluencerag.parse.Parser;
 import org.example.confluencerag.storage.SqliteStore;
@@ -68,6 +67,20 @@ class SynchronizerTest {
                 {"id":"%d","title":"%s","space":{"key":"SPC"},
                  "version":{"number":%d},"body":{"storage":{"value":"%s"}}}
                 """.formatted(id, title, version, body);
+    }
+
+    private void seedExistingPage() {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>сохранённый текст</p>"));
+        assertTrue(synchronizer.sync("SPC").listComplete());
+    }
+
+    private void assertFailedListPreservesExistingPage(SyncReport report) {
+        assertFalse(report.listComplete());
+        assertNotNull(report.error());
+        assertFalse(report.error().isBlank());
+        assertEquals(1, store.existingPages().size());
+        assertEquals(1, store.search("сохранённый текст", 10).size());
     }
 
     @Test
@@ -166,6 +179,62 @@ class SynchronizerTest {
     }
 
     @Test
+    void malformedResponseWithoutResultsDoesNotDeleteExistingPages() {
+        seedExistingPage();
+        fake.enqueueList("{\"_links\":{}}");
+
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC"));
+    }
+
+    @Test
+    void nonArrayResultsDoesNotDeleteExistingPages() {
+        seedExistingPage();
+        fake.enqueueList("{\"results\":{\"id\":\"1\"}}");
+
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC"));
+    }
+
+    @Test
+    void malformedPageInResultsDoesNotDeleteExistingPages() {
+        seedExistingPage();
+        fake.enqueueList("{\"results\":[{\"id\":\"1\",\"title\":\"Первая\",\"version\":{\"number\":1}}]}");
+
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC"));
+    }
+
+    @Test
+    void malformedNextLinkDoesNotDeleteExistingPages() {
+        seedExistingPage();
+        fake.enqueueList("{\"results\":[],\"_links\":{\"next\":17}}");
+
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC"));
+    }
+
+    @Test
+    void failureOnLaterPaginationPageDoesNotDeleteExistingPages() {
+        seedExistingPage();
+        int requestsBeforeFailure = fake.listRequests();
+        fake.enqueueListStatus(200);
+        fake.enqueueList("{\"results\":[],\"_links\":{\"next\":\"/rest/api/content?start=200\"}}");
+        fake.enqueueListStatus(500);
+
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC"));
+        assertEquals(requestsBeforeFailure + 2, fake.listRequests());
+    }
+
+    @Test
+    void validEmptyListStillDeletesPagesThatAreActuallyAbsent() {
+        seedExistingPage();
+        fake.enqueueList("{\"results\":[]}");
+
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertTrue(report.listComplete());
+        assertEquals(1, report.removed());
+        assertTrue(store.existingPages().isEmpty());
+    }
+
+    @Test
     void keepsOldIndexOnLoadError() {
         fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
         fake.setContent("1", contentJson(1, "Первая", 1, "<p>рабочий текст</p>"));
@@ -251,10 +320,10 @@ class SynchronizerTest {
                  "version":{"number":1},"body":{"storage":{"value":"<p>текст</p>"}}}
                 """);
 
-        ConfluenceException e = assertThrows(ConfluenceException.class,
-                () -> synchronizer.sync("SPC", List.of(1L)));
+        SyncReport report = synchronizer.sync("SPC", List.of(1L));
 
-        assertTrue(e.getMessage().contains("SPC"));
+        assertFalse(report.listComplete());
+        assertTrue(report.error().contains("SPC"));
         assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
     }
 
@@ -262,10 +331,10 @@ class SynchronizerTest {
     void rejectsMissingRoot() {
         fake.setStatus("42", 404);
 
-        ConfluenceException e = assertThrows(ConfluenceException.class,
-                () -> synchronizer.sync("SPC", List.of(42L)));
+        SyncReport report = synchronizer.sync("SPC", List.of(42L));
 
-        assertTrue(e.isNotFound());
+        assertFalse(report.listComplete());
+        assertTrue(report.error().contains("404"));
         assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
     }
 

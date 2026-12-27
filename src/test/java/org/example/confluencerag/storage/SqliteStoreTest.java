@@ -5,9 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import org.example.confluencerag.chunk.Chunk;
@@ -181,5 +184,126 @@ class SqliteStoreTest {
         // Удаляем страницу — все FTS-записи должны быть удалены.
         store.deletePage(1L);
         assertEquals(0, store.search("новый текст гамма", 10).size(), "FTS-записи удалены вместе со страницей");
+    }
+
+    @Test
+    void commitFailureRemainsPrimaryWhenRollbackFailsAndConnectionIsRetired() throws Exception {
+        store.close();
+        Connection delegate = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("fault.db"));
+        boolean[] failCommit = {false};
+        boolean[] failRollback = {false};
+        int[] closeCalls = {0};
+        Connection proxy = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(), new Class<?>[]{Connection.class}, (p, method, args) -> {
+                    if (method.getName().equals("commit") && failCommit[0])
+                        throw new SQLException("commit fault");
+                    if (method.getName().equals("rollback") && failRollback[0])
+                        throw new SQLException("rollback fault");
+                    if (method.getName().equals("close")) closeCalls[0]++;
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        store = new SqliteStore(proxy);
+        store.beginTransaction();
+        failCommit[0] = failRollback[0] = true;
+
+        StorageException failure = assertThrows(StorageException.class, store::commitTransaction);
+
+        assertEquals("commit fault", failure.getCause().getMessage());
+        assertEquals(1, failure.getCause().getSuppressed().length);
+        assertEquals("rollback fault", failure.getCause().getSuppressed()[0].getMessage());
+        assertTrue(!store.isUsable());
+        StorageException readFailure = assertThrows(StorageException.class, store::existingPages);
+        assertTrue(readFailure.getMessage().contains("непригодно"));
+        StorageException writeFailure = assertThrows(StorageException.class, () -> store.upsertPage(
+                page(1, "must fail", ""), List.of(new Chunk("", "text", 1))));
+        assertTrue(writeFailure.getMessage().contains("непригодно"));
+        store.close();
+        assertEquals(1, closeCalls[0], "close() повторно не закрывает уже выведенное соединение");
+    }
+
+    @Test
+    void restoreAutoCommitFailureAfterCommitReportsFailureAndDisablesConnection() throws Exception {
+        store.close();
+        Connection delegate = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("restore-fault.db"));
+        boolean[] failRestore = {false};
+        Connection proxy = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(), new Class<?>[]{Connection.class}, (p, method, args) -> {
+                    if (method.getName().equals("setAutoCommit") && Boolean.TRUE.equals(args[0]) && failRestore[0])
+                        throw new SQLException("restore fault");
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        store = new SqliteStore(proxy);
+        store.beginTransaction();
+        failRestore[0] = true;
+
+        StorageException failure = assertThrows(StorageException.class, store::commitTransaction);
+
+        assertEquals("restore fault", failure.getCause().getMessage());
+        assertThrows(StorageException.class, store::beginTransaction);
+    }
+
+    @Test
+    void restoreFailureAfterCommitFailureIsSuppressedOnCommitError() throws Exception {
+        store.close();
+        Connection delegate = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("commit-restore-fault.db"));
+        boolean[] failCommit = {false};
+        boolean[] failRestore = {false};
+        Connection proxy = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(), new Class<?>[]{Connection.class}, (p, method, args) -> {
+                    if (method.getName().equals("commit") && failCommit[0])
+                        throw new SQLException("commit fault");
+                    if (method.getName().equals("setAutoCommit") && Boolean.TRUE.equals(args[0]) && failRestore[0])
+                        throw new SQLException("restore fault");
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        store = new SqliteStore(proxy);
+        store.beginTransaction();
+        failCommit[0] = failRestore[0] = true;
+
+        StorageException failure = assertThrows(StorageException.class, store::commitTransaction);
+
+        assertEquals("commit fault", failure.getCause().getMessage());
+        assertEquals(1, failure.getCause().getSuppressed().length);
+        assertEquals("restore fault", failure.getCause().getSuppressed()[0].getMessage());
+        assertThrows(StorageException.class, store::beginTransaction);
+    }
+
+    @Test
+    void synchronizerStyleRollbackAfterCommitFailureDoesNotRollbackTwice() throws Exception {
+        store.close();
+        Connection delegate = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("single-rollback.db"));
+        boolean[] failCommit = {false};
+        int[] rollbackCalls = {0};
+        Connection proxy = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(), new Class<?>[]{Connection.class}, (p, method, args) -> {
+                    if (method.getName().equals("commit") && failCommit[0])
+                        throw new SQLException("commit fault");
+                    if (method.getName().equals("rollback")) rollbackCalls[0]++;
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        store = new SqliteStore(proxy);
+        store.beginTransaction();
+        failCommit[0] = true;
+
+        assertThrows(StorageException.class, store::commitTransaction);
+        store.rollbackTransaction();
+
+        assertEquals(1, rollbackCalls[0]);
     }
 }

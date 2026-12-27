@@ -25,6 +25,8 @@ public final class SqliteStore implements AutoCloseable {
     private static final int CURRENT_SCHEMA_VERSION = 1;
 
     private final Connection conn;
+    private boolean unusable;
+    private boolean transactionActive;
 
     public SqliteStore(String dbPath) {
         this(dbPath, null);
@@ -50,6 +52,16 @@ public final class SqliteStore implements AutoCloseable {
             createSchema();
         } catch (SQLException e) {
             throw new StorageException("Не удалось открыть/создать SQLite-базу: " + dbPath, e);
+        }
+    }
+
+    /** JDBC injection seam for transaction failure tests. */
+    SqliteStore(Connection connection) {
+        this.conn = Objects.requireNonNull(connection, "connection");
+        try {
+            createSchema();
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось создать SQLite-схему", e);
         }
     }
 
@@ -119,7 +131,13 @@ public final class SqliteStore implements AutoCloseable {
      * Возвращает JDBC-соединение (для VectorStore).
      */
     public Connection getConnection() {
+        ensureUsable();
         return conn;
+    }
+
+    /** Returns whether this store can still safely serve operations. */
+    public boolean isUsable() {
+        return !unusable;
     }
 
     /**
@@ -128,6 +146,7 @@ public final class SqliteStore implements AutoCloseable {
      * @param dimension размерность векторов
      */
     public void createVectorSchema(int dimension) {
+        ensureUsable();
         VectorStore vectorStore = new VectorStore(conn, dimension);
         vectorStore.createSchema();
     }
@@ -136,9 +155,12 @@ public final class SqliteStore implements AutoCloseable {
      * Начинает транзакцию (для внешнего управления).
      */
     public void beginTransaction() {
+        ensureUsable();
         try {
             conn.setAutoCommit(false);
+            transactionActive = true;
         } catch (SQLException e) {
+            poisonConnection(e);
             throw new StorageException("Не удалось начать транзакцию", e);
         }
     }
@@ -147,27 +169,47 @@ public final class SqliteStore implements AutoCloseable {
      * Коммитит текущую транзакцию.
      */
     public void commitTransaction() {
+        ensureUsable();
         try {
             conn.commit();
         } catch (SQLException e) {
+            finishFailedTransaction(e);
             throw new StorageException("Не удалось завершить транзакцию", e);
-        } finally {
-            restoreAutoCommit();
         }
+        transactionActive = false;
+        restoreAutoCommitOrThrow("Не удалось восстановить режим соединения после commit");
     }
 
     /**
      * Откатывает текущую транзакцию.
      */
     public void rollbackTransaction() {
-        rollbackQuietly();
-        restoreAutoCommit();
+        if (!transactionActive) return;
+        ensureUsable();
+        SQLException failure = null;
+        try {
+            conn.rollback();
+        } catch (SQLException e) {
+            failure = e;
+        }
+        if (failure != null) {
+            poisonConnection(failure);
+            throw new StorageException("Не удалось безопасно завершить rollback", failure);
+        }
+        transactionActive = false;
+        try {
+            conn.setAutoCommit(true);
+        } catch (SQLException e) {
+            poisonConnection(e);
+            throw new StorageException("Не удалось безопасно завершить rollback", e);
+        }
     }
 
     /**
      * Удаляет данные страницы (chunks и FTS), но не саму страницу.
      */
     public void deletePageData(long pageId) {
+        ensureUsable();
         try {
             deletePageDataInternal(pageId);
         } catch (SQLException e) {
@@ -179,6 +221,7 @@ public final class SqliteStore implements AutoCloseable {
      * Сохраняет строку страницы.
      */
     public void upsertPageRow(PageContent page) {
+        ensureUsable();
         try {
             upsertPageRowInternal(page);
         } catch (SQLException e) {
@@ -190,6 +233,7 @@ public final class SqliteStore implements AutoCloseable {
      * Вставляет chunks и возвращает их ID.
      */
     public List<Long> insertChunksAndGetIds(PageContent page, List<Chunk> chunks) {
+        ensureUsable();
         try {
             return insertChunksInternal(page, chunks);
         } catch (SQLException e) {
@@ -201,6 +245,7 @@ public final class SqliteStore implements AutoCloseable {
      * Возвращает ID chunks для страницы.
      */
     public List<Long> getChunkIdsForPage(long pageId) {
+        ensureUsable();
         List<Long> ids = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement("SELECT chunk_id FROM chunks WHERE page_id = ? ORDER BY ordinal")) {
             ps.setLong(1, pageId);
@@ -219,6 +264,7 @@ public final class SqliteStore implements AutoCloseable {
      * Удаляет строку страницы.
      */
     public void deletePageRow(long pageId) {
+        ensureUsable();
         try (PreparedStatement delPage = conn.prepareStatement("DELETE FROM pages WHERE page_id = ?")) {
             delPage.setLong(1, pageId);
             delPage.executeUpdate();
@@ -234,9 +280,12 @@ public final class SqliteStore implements AutoCloseable {
     public void upsertPage(PageContent page, List<Chunk> chunks) {
         Objects.requireNonNull(page, "page");
         Objects.requireNonNull(chunks, "chunks");
+        ensureUsable();
         try {
             conn.setAutoCommit(false);
+            transactionActive = true;
         } catch (SQLException e) {
+            poisonConnection(e);
             throw new StorageException("Не удалось начать транзакцию", e);
         }
         try {
@@ -244,19 +293,22 @@ public final class SqliteStore implements AutoCloseable {
             upsertPageRowInternal(page);
             insertChunksInternal(page, chunks);
             conn.commit();
+            transactionActive = false;
         } catch (SQLException e) {
-            rollbackQuietly();
+            finishFailedTransaction(e);
             throw new StorageException("Не удалось сохранить страницу " + page.id(), e);
-        } finally {
-            restoreAutoCommit();
         }
+        restoreAutoCommitOrThrow("Страница сохранена, но не удалось восстановить режим соединения");
     }
 
     /** Удаляет страницу вместе с её фрагментами и FTS-записями. */
     public void deletePage(long pageId) {
+        ensureUsable();
         try {
             conn.setAutoCommit(false);
+            transactionActive = true;
         } catch (SQLException e) {
+            poisonConnection(e);
             throw new StorageException("Не удалось начать транзакцию", e);
         }
         try {
@@ -266,16 +318,17 @@ public final class SqliteStore implements AutoCloseable {
                 delPage.executeUpdate();
             }
             conn.commit();
+            transactionActive = false;
         } catch (SQLException e) {
-            rollbackQuietly();
+            finishFailedTransaction(e);
             throw new StorageException("Не удалось удалить страницу " + pageId, e);
-        } finally {
-            restoreAutoCommit();
         }
+        restoreAutoCommitOrThrow("Страница удалена, но не удалось восстановить режим соединения");
     }
 
     /** Возвращает страницы, уже сохранённые в индексе (для сравнения с Confluence). */
     public List<PageMeta> existingPages() {
+        ensureUsable();
         List<PageMeta> out = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement("SELECT page_id, version FROM pages");
              ResultSet rs = ps.executeQuery()) {
@@ -290,6 +343,7 @@ public final class SqliteStore implements AutoCloseable {
 
     /** Полнотекстовый поиск по FTS5; результаты упорядочены по релевантности. */
     public List<SearchResult> search(String query, int limit) {
+        ensureUsable();
         if (query == null || query.isBlank()) {
             return List.of();
         }
@@ -408,24 +462,57 @@ public final class SqliteStore implements AutoCloseable {
         return sb.toString();
     }
 
-    private void rollbackQuietly() {
+    private void finishFailedTransaction(SQLException original) {
+        boolean rollbackSucceeded = true;
         try {
             conn.rollback();
-        } catch (SQLException ignored) {
-            // откат уже не критичен
+        } catch (SQLException rollbackFailure) {
+            original.addSuppressed(rollbackFailure);
+            poisonConnection(original);
+            rollbackSucceeded = false;
+        }
+        // setAutoCommit(true) may commit an active transaction. Never call it
+        // after a failed rollback; the connection has already been retired.
+        if (!rollbackSucceeded) return;
+        transactionActive = false;
+        try {
+            conn.setAutoCommit(true);
+        } catch (SQLException restoreFailure) {
+            original.addSuppressed(restoreFailure);
+            poisonConnection(original);
         }
     }
 
-    private void restoreAutoCommit() {
+    private void restoreAutoCommitOrThrow(String message) {
         try {
             conn.setAutoCommit(true);
-        } catch (SQLException ignored) {
-            // соединение может быть уже закрыто
+        } catch (SQLException e) {
+            poisonConnection(e);
+            throw new StorageException(message, e);
+        }
+    }
+
+    private void ensureUsable() {
+        if (unusable) {
+            throw new StorageException("SQLite-соединение непригодно после ошибки транзакции");
+        }
+    }
+
+    private void poisonConnection(Throwable original) {
+        unusable = true;
+        transactionActive = false;
+        try {
+            conn.close();
+        } catch (SQLException closeFailure) {
+            original.addSuppressed(closeFailure);
         }
     }
 
     @Override
     public void close() {
+        if (unusable) return;
+        unusable = true;
+        transactionActive = false;
         try {
             conn.close();
         } catch (SQLException e) {

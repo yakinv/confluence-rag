@@ -4,6 +4,7 @@ import org.example.confluencerag.chunk.ApproximateTokenCounter;
 import org.example.confluencerag.chunk.Chunker;
 import org.example.confluencerag.confluence.ConfluenceClient;
 import org.example.confluencerag.confluence.FakeConfluence;
+import org.example.confluencerag.embed.EmbeddingException;
 import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.parse.Parser;
 import org.example.confluencerag.storage.SqliteStore;
@@ -20,6 +21,10 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -123,6 +128,94 @@ class SynchronizerTransactionTest {
 
     private int countVectors() {
         return vectorStore.count();
+    }
+
+    private List<String> chunkSnapshot(long pageId) throws Exception {
+        List<String> rows = new ArrayList<>();
+        try (Statement st = store.getConnection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT chunk_id, ordinal, heading_path, text, token_count "
+                     + "FROM chunks WHERE page_id = " + pageId + " ORDER BY ordinal")) {
+            while (rs.next()) {
+                rows.add(rs.getLong(1) + "|" + rs.getInt(2) + "|" + rs.getString(3)
+                        + "|" + rs.getString(4) + "|" + rs.getInt(5));
+            }
+        }
+        return rows;
+    }
+
+    private List<String> ftsSnapshot(long pageId) throws Exception {
+        List<String> rows = new ArrayList<>();
+        try (java.sql.PreparedStatement ps = store.getConnection().prepareStatement(
+                "SELECT rowid, page_title, heading_path, text FROM chunks_fts "
+                        + "WHERE rowid IN (SELECT chunk_id FROM chunks WHERE page_id = ?) ORDER BY rowid")) {
+            ps.setLong(1, pageId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows.add(rs.getLong(1) + "|" + rs.getString(2) + "|" + rs.getString(3)
+                            + "|" + rs.getString(4));
+                }
+            }
+        }
+        return rows;
+    }
+
+    private Map<Long, String> vectorSnapshot(long pageId) throws Exception {
+        Map<Long, String> rows = new LinkedHashMap<>();
+        try (java.sql.PreparedStatement ps = store.getConnection().prepareStatement(
+                "SELECT v.chunk_id, hex(v.embedding) FROM vec_chunks v "
+                        + "JOIN chunks c ON c.chunk_id = v.chunk_id WHERE c.page_id = ? ORDER BY v.chunk_id")) {
+            ps.setLong(1, pageId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows.put(rs.getLong(1), rs.getString(2));
+                }
+            }
+        }
+        return rows;
+    }
+
+    @Test
+    void embeddingFailureRollsBackUpdatedPageAndContinuesWithNextPage() throws Exception {
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>старая версия страницы</p>"));
+        SyncReport initial = synchronizer.sync("SPC");
+        assertEquals(1, initial.added());
+
+        int oldVersion = store.existingPages().stream()
+                .filter(page -> page.pageId() == 1L).findFirst().orElseThrow().version();
+        List<String> oldChunks = chunkSnapshot(1);
+        List<String> oldFts = ftsSnapshot(1);
+        Map<Long, String> oldVectors = vectorSnapshot(1);
+        assertFalse(oldChunks.isEmpty());
+        assertEquals(oldChunks.size(), oldVectors.size());
+
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2), pageJson(2, "Вторая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>FAIL embedding update</p>"));
+        fake.setContent("2", contentJson(2, "Вторая", 1, "<p>следующая страница обработана</p>"));
+        Synchronizer failingOnePage = new Synchronizer(client, store, new Parser(),
+                new Chunker(new ApproximateTokenCounter()), text -> {
+                    if (text.contains("FAIL")) {
+                        throw new EmbeddingException("simulated inference failure", new IllegalStateException("test"));
+                    }
+                    float[] embedding = new float[DIMENSION];
+                    embedding[0] = 1.0f;
+                    return embedding;
+                }, vectorStore);
+
+        SyncReport report = failingOnePage.sync("SPC");
+
+        assertTrue(report.listComplete());
+        assertEquals(0, report.updated());
+        assertEquals(1, report.added(), "следующая страница должна быть обработана");
+        assertEquals(1, report.failed(), "страница с ошибкой embeddings должна считаться failed");
+        assertEquals(0, report.removed());
+        assertEquals(oldVersion, store.existingPages().stream()
+                .filter(page -> page.pageId() == 1L).findFirst().orElseThrow().version());
+        assertEquals(oldChunks, chunkSnapshot(1), "старые chunks должны сохраниться целиком");
+        assertEquals(oldFts, ftsSnapshot(1), "старые FTS-записи должны сохраниться целиком");
+        assertEquals(oldVectors, vectorSnapshot(1), "старые vectors должны сохраниться без изменений");
+        assertEquals(1, store.search("следующая страница обработана", 10).size());
+        assertEquals(1, vectorSnapshot(2).size(), "для следующей страницы должен сохраниться vector");
     }
 
     @Test

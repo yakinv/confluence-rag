@@ -15,6 +15,7 @@ import org.example.confluencerag.confluence.ConfluenceClient;
 import org.example.confluencerag.confluence.ConfluenceException;
 import org.example.confluencerag.confluence.PageContent;
 import org.example.confluencerag.confluence.PageRef;
+import org.example.confluencerag.embed.EmbeddingException;
 import org.example.confluencerag.parse.ParseException;
 import org.example.confluencerag.parse.ParsedBlock;
 import org.example.confluencerag.parse.Parser;
@@ -53,21 +54,33 @@ public final class Synchronizer {
     private final SqliteStore store;
     private final Parser parser;
     private final Chunker chunker;
-    private final EmbeddingService embeddingService;
+    private final DocumentEmbedder documentEmbedder;
     private final VectorStore vectorStore;
 
     public Synchronizer(ConfluenceClient client, SqliteStore store, Parser parser, Chunker chunker) {
-        this(client, store, parser, chunker, null, null);
+        this(client, store, parser, chunker, (EmbeddingService) null, null);
     }
 
     public Synchronizer(ConfluenceClient client, SqliteStore store, Parser parser, Chunker chunker,
                         EmbeddingService embeddingService, VectorStore vectorStore) {
+        this(client, store, parser, chunker,
+                embeddingService == null ? null : embeddingService::embedDocument, vectorStore);
+    }
+
+    /** Package-private inference seam for deterministic transaction tests. */
+    Synchronizer(ConfluenceClient client, SqliteStore store, Parser parser, Chunker chunker,
+                 DocumentEmbedder documentEmbedder, VectorStore vectorStore) {
         this.client = client;
         this.store = store;
         this.parser = parser;
         this.chunker = chunker;
-        this.embeddingService = embeddingService;
+        this.documentEmbedder = documentEmbedder;
         this.vectorStore = vectorStore;
+    }
+
+    @FunctionalInterface
+    interface DocumentEmbedder {
+        float[] embedDocument(String text);
     }
 
     public SyncReport sync(String spaceKey) {
@@ -85,15 +98,15 @@ public final class Synchronizer {
     public SyncReport sync(String spaceKey, List<Long> rootPageIds) {
         Objects.requireNonNull(rootPageIds, "rootPageIds");
         List<PageRef> remote;
-        if (rootPageIds.isEmpty()) {
-            try {
+        try {
+            if (rootPageIds.isEmpty()) {
                 remote = client.listPages(spaceKey);
-            } catch (ConfluenceException e) {
-                LOG.log(Level.WARNING, "Не удалось получить полный список страниц: " + e.getMessage());
-                return SyncReport.listFailed(e.getMessage());
+            } else {
+                remote = collectRootPages(spaceKey, rootPageIds);
             }
-        } else {
-            remote = collectRootPages(spaceKey, rootPageIds);
+        } catch (ConfluenceException e) {
+            LOG.log(Level.WARNING, "Не удалось получить полный список страниц: " + e.getMessage());
+            return SyncReport.listFailed(e.getMessage());
         }
 
         Map<Long, Integer> existing = new HashMap<>();
@@ -149,6 +162,7 @@ public final class Synchronizer {
                         deletePageWithVectors(ref.id());
                         removed++;
                     } catch (StorageException storageError) {
+                        if (!store.isUsable()) throw storageError;
                         failed++;
                         LOG.log(Level.WARNING, "Не удалось удалить отсутствующую страницу " + ref.id()
                                 + " из индекса: " + storageError.getMessage());
@@ -162,7 +176,12 @@ public final class Synchronizer {
                 failed++;
                 LOG.log(Level.WARNING, "Не удалось разобрать страницу " + ref.id()
                         + ": " + e.getMessage());
+            } catch (EmbeddingException e) {
+                failed++;
+                LOG.log(Level.WARNING, "Не удалось вычислить embedding для страницы " + ref.id()
+                        + "; прежняя версия индекса сохранена: " + e.getMessage());
             } catch (StorageException e) {
+                if (!store.isUsable()) throw e;
                 failed++;
                 LOG.log(Level.WARNING, "Не удалось сохранить страницу " + ref.id()
                         + "; прежняя версия индекса сохранена: " + e.getMessage());
@@ -176,6 +195,7 @@ public final class Synchronizer {
                     deletePageWithVectors(id);
                     removed++;
                 } catch (StorageException e) {
+                    if (!store.isUsable()) throw e;
                     failed++;
                     LOG.log(Level.WARNING, "Не удалось удалить страницу " + id
                             + " из индекса: " + e.getMessage());
@@ -238,16 +258,24 @@ public final class Synchronizer {
             // 4. Вставляем chunks и FTS.
             List<Long> chunkIds = store.insertChunksAndGetIds(page, chunks);
             // 5. Генерируем embeddings и сохраняем векторы (только в гибридном режиме).
-            if (embeddingService != null && vectorStore != null) {
+            if (documentEmbedder != null && vectorStore != null) {
                 for (int i = 0; i < chunks.size(); i++) {
-                    float[] embedding = embeddingService.embedDocument(chunks.get(i).text());
+                    float[] embedding = documentEmbedder.embedDocument(chunks.get(i).text());
                     vectorStore.upsertVector(chunkIds.get(i), embedding);
                 }
             }
             // 6. Коммитим.
             store.commitTransaction();
         } catch (Exception e) {
-            store.rollbackTransaction();
+            try {
+                store.rollbackTransaction();
+            } catch (StorageException rollbackFailure) {
+                if (!store.isUsable()) {
+                    rollbackFailure.addSuppressed(e);
+                    throw rollbackFailure;
+                }
+                e.addSuppressed(rollbackFailure);
+            }
             if (e instanceof RuntimeException re) {
                 throw re;
             }
@@ -275,7 +303,15 @@ public final class Synchronizer {
             // 4. Коммитим.
             store.commitTransaction();
         } catch (Exception e) {
-            store.rollbackTransaction();
+            try {
+                store.rollbackTransaction();
+            } catch (StorageException rollbackFailure) {
+                if (!store.isUsable()) {
+                    rollbackFailure.addSuppressed(e);
+                    throw rollbackFailure;
+                }
+                e.addSuppressed(rollbackFailure);
+            }
             if (e instanceof RuntimeException re) {
                 throw re;
             }

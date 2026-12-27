@@ -10,6 +10,7 @@ import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.TextContent;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
 import org.example.confluencerag.storage.SqliteStore;
+import org.example.confluencerag.Main;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -91,9 +92,16 @@ class McpServerTest {
     }
 
     private McpSyncClient startServer(Map<String, String> env) {
+        return startServer(env, TestServerLauncher.class);
+    }
+
+    private McpSyncClient startServer(Map<String, String> env, Class<?> entryPoint) {
         String javaExe = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+        String[] args = entryPoint == Main.class
+                ? new String[]{"-cp", System.getProperty("java.class.path"), entryPoint.getName(), "mcp"}
+                : new String[]{"-cp", System.getProperty("java.class.path"), entryPoint.getName()};
         ServerParameters params = ServerParameters.builder(javaExe)
-                .args("-cp", System.getProperty("java.class.path"), TestServerLauncher.class.getName())
+                .args(args)
                 .env(env)
                 .build();
         transport = new StdioClientTransport(params, McpJsonDefaults.getMapper());
@@ -202,6 +210,15 @@ class McpServerTest {
 
         CallToolResult result = call(Map.of("query", "интеграция"));
         assertFalse(result.isError(), "Поиск должен работать без конфигурации Confluence");
+    }
+
+    @Test
+    void mainEntryPointStartsMcpWithoutStdoutDiagnostics() {
+        client = startServer(localEnv(dbPath), Main.class);
+
+        List<Tool> tools = client.listTools().tools();
+        assertEquals(1, tools.size(), "MCP STDIO stdout содержит корректный протокол");
+        assertEquals("search_documentation", tools.get(0).name());
     }
 
     @Test

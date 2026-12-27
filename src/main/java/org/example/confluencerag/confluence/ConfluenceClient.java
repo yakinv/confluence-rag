@@ -4,6 +4,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
+import java.net.IDN;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -37,6 +38,7 @@ public final class ConfluenceClient implements AutoCloseable {
     private static final long RETRY_BACKOFF_MILLIS = 250L;
 
     private final String baseUrl;
+    private final Origin baseOrigin;
     private final String token;
     private final HttpClient http;
     private final Duration timeout;
@@ -55,6 +57,7 @@ public final class ConfluenceClient implements AutoCloseable {
      */
     public ConfluenceClient(String baseUrl, String token, HttpClient http, Duration timeout) {
         this.baseUrl = normalizeBaseUrl(baseUrl);
+        this.baseOrigin = originOf(URI.create(this.baseUrl));
         this.token = Objects.requireNonNull(token, "token");
         this.http = Objects.requireNonNull(http, "http");
         this.timeout = Objects.requireNonNull(timeout, "timeout");
@@ -103,14 +106,10 @@ public final class ConfluenceClient implements AutoCloseable {
                 throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
             }
             JsonNode root = getJson(url);
-            JsonNode results = root.path("results");
-            if (results.isArray()) {
-                for (JsonNode r : results) {
-                    all.add(toPageRef(r));
-                }
+            for (JsonNode r : requireResults(root)) {
+                all.add(toPageRef(r));
             }
-            JsonNode next = root.path("_links").path("next");
-            url = (next.isTextual() && !next.asText().isBlank()) ? resolveNext(next.asText()) : null;
+            url = nextPageUrl(root);
         }
         return all;
     }
@@ -148,14 +147,10 @@ public final class ConfluenceClient implements AutoCloseable {
                 throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
             }
             JsonNode root = getJson(url);
-            JsonNode results = root.path("results");
-            if (results.isArray()) {
-                for (JsonNode r : results) {
-                    all.add(toPageRef(r));
-                }
+            for (JsonNode r : requireResults(root)) {
+                all.add(toPageRef(r));
             }
-            JsonNode next = root.path("_links").path("next");
-            url = (next.isTextual() && !next.asText().isBlank()) ? resolveNext(next.asText()) : null;
+            url = nextPageUrl(root);
         }
         return all;
     }
@@ -179,12 +174,112 @@ public final class ConfluenceClient implements AutoCloseable {
     }
 
     private PageRef toPageRef(JsonNode r) {
-        long id = r.path("id").asLong();
-        String title = r.path("title").asText("");
-        String spaceKey = r.path("space").path("key").asText("");
-        int version = r.path("version").path("number").asInt(0);
-        String url = resolveUrl(r.path("_links").path("webui").asText(""), id);
+        if (r == null || !r.isObject()) {
+            throw malformedListResponse("Элемент results должен быть объектом страницы");
+        }
+        long id = requiredLong(r.get("id"), "id");
+        String title = requiredText(r.get("title"), "title");
+        JsonNode space = r.get("space");
+        if (space == null || !space.isObject()) {
+            throw malformedListResponse("У страницы отсутствует объект space");
+        }
+        String spaceKey = requiredText(space.get("key"), "space.key");
+        JsonNode versionNode = r.get("version");
+        if (versionNode == null || !versionNode.isObject()) {
+            throw malformedListResponse("У страницы отсутствует объект version");
+        }
+        int version = requiredInt(versionNode.get("number"), "version.number");
+
+        String webui = "";
+        JsonNode links = r.get("_links");
+        if (links != null) {
+            if (!links.isObject()) {
+                throw malformedListResponse("Поле _links страницы должно быть объектом");
+            }
+            JsonNode webuiNode = links.get("webui");
+            if (webuiNode != null) {
+                if (!webuiNode.isTextual()) {
+                    throw malformedListResponse("Поле _links.webui страницы должно быть строкой");
+                }
+                webui = webuiNode.asText();
+            }
+        }
+        String url = resolveUrl(webui, id);
         return new PageRef(id, title, spaceKey, version, url);
+    }
+
+    private JsonNode requireResults(JsonNode root) {
+        if (root == null || !root.isObject()) {
+            throw malformedListResponse("Ответ списка страниц должен быть JSON-объектом");
+        }
+        JsonNode results = root.get("results");
+        if (results == null || !results.isArray()) {
+            throw malformedListResponse("В ответе списка страниц поле results должно быть массивом");
+        }
+        return results;
+    }
+
+    private String nextPageUrl(JsonNode root) {
+        JsonNode links = root.get("_links");
+        if (links == null) {
+            return null;
+        }
+        if (!links.isObject()) {
+            throw malformedListResponse("Поле _links в ответе списка страниц должно быть объектом");
+        }
+        JsonNode next = links.get("next");
+        if (next == null) {
+            return null;
+        }
+        if (!next.isTextual() || next.asText().isBlank()) {
+            throw malformedListResponse("Поле _links.next должно быть непустой строкой");
+        }
+        try {
+            return resolveNext(next.asText());
+        } catch (ConfluenceException e) {
+            throw new ConfluenceException("Некорректное поле _links.next в ответе списка страниц", 0, e);
+        }
+    }
+
+    private static String requiredText(JsonNode value, String field) {
+        if (value == null || !value.isTextual() || value.asText().isBlank()) {
+            throw malformedListResponse("Поле страницы " + field + " должно быть непустой строкой");
+        }
+        return value.asText();
+    }
+
+    private static long requiredLong(JsonNode value, String field) {
+        if (value == null || !(value.isTextual() || value.isIntegralNumber())) {
+            throw malformedListResponse("Поле страницы " + field + " должно быть целым числом");
+        }
+        try {
+            long parsed = Long.parseLong(value.asText());
+            if (parsed <= 0) {
+                throw new NumberFormatException("non-positive");
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw malformedListResponse("Поле страницы " + field + " содержит некорректный ID");
+        }
+    }
+
+    private static int requiredInt(JsonNode value, String field) {
+        if (value == null || !(value.isTextual() || value.isIntegralNumber())) {
+            throw malformedListResponse("Поле страницы " + field + " должно быть целым числом");
+        }
+        try {
+            int parsed = Integer.parseInt(value.asText());
+            if (parsed <= 0) {
+                throw new NumberFormatException("non-positive");
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw malformedListResponse("Поле страницы " + field + " содержит некорректную версию");
+        }
+    }
+
+    private static ConfluenceException malformedListResponse(String details) {
+        return new ConfluenceException("Некорректный ответ списка страниц Confluence: " + details, 0);
     }
 
     private String resolveUrl(String webui, long id) {
@@ -197,11 +292,67 @@ public final class ConfluenceClient implements AutoCloseable {
         return baseUrl + (webui.startsWith("/") ? webui : "/" + webui);
     }
 
-    private String resolveNext(String next) {
-        if (next.startsWith("http://") || next.startsWith("https://")) {
-            return next;
+    String resolveNext(String next) {
+        return resolveNext(baseUrl, baseOrigin, next);
+    }
+
+    /** Resolves a Confluence pagination link without allowing it to change origin. */
+    static String resolveNext(String baseUrl, Origin baseOrigin, String next) {
+        try {
+            URI candidate = URI.create(next);
+            URI resolved;
+            if (candidate.isAbsolute()) {
+                resolved = candidate;
+            } else if (candidate.getRawAuthority() != null) {
+                // Network-path references (//host/path) inherit the base scheme and
+                // are checked below exactly like absolute URLs.
+                resolved = URI.create(baseOrigin.scheme() + ":" + next);
+            } else {
+                // Confluence commonly returns /rest/... while baseUrl may include a
+                // deployment context path. Preserve the existing concatenation rule.
+                resolved = URI.create(baseUrl + (next.startsWith("/") ? next : "/" + next));
+            }
+
+            Origin targetOrigin = originOf(resolved);
+            if (resolved.getUserInfo() != null || !baseOrigin.equals(targetOrigin)) {
+                throw new ConfluenceException("URL пагинации указывает на недоверенный origin", 0);
+            }
+            return resolved.toASCIIString();
+        } catch (IllegalArgumentException e) {
+            throw new ConfluenceException("Недопустимый URL пагинации", 0, e);
         }
-        return baseUrl + (next.startsWith("/") ? next : "/" + next);
+    }
+
+    private static Origin originOf(URI uri) {
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null || host == null || host.isBlank()
+                || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+            throw new IllegalArgumentException("URL должен содержать HTTP(S) scheme и hostname");
+        }
+
+        String normalizedScheme = scheme.toLowerCase(java.util.Locale.ROOT);
+        String normalizedHost;
+        try {
+            // IDN normalization and case folding avoid spelling-based hostname
+            // differences while rejecting authorities URI cannot parse safely.
+            normalizedHost = IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES)
+                    .toLowerCase(java.util.Locale.ROOT);
+        } catch (IllegalArgumentException e) {
+            // IPv6 literals are not IDNs; URI already validated their syntax.
+            if (host.indexOf(':') < 0) {
+                throw e;
+            }
+            normalizedHost = host.toLowerCase(java.util.Locale.ROOT);
+        }
+        int port = uri.getPort();
+        if (port == -1) {
+            port = normalizedScheme.equals("https") ? 443 : 80;
+        }
+        return new Origin(normalizedScheme, normalizedHost, port);
+    }
+
+    record Origin(String scheme, String host, int port) {
     }
 
     private JsonNode getJson(String url) {

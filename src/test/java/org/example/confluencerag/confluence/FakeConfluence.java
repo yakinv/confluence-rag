@@ -25,6 +25,7 @@ public final class FakeConfluence implements AutoCloseable {
     private final Map<String, Object> content = new ConcurrentHashMap<>();
     private final Map<String, Queue<String>> childResponses = new ConcurrentHashMap<>();
     private volatile String lastAuth;
+    private volatile String listRedirect;
     private volatile int listErrorStatus = 0;
     private final java.util.concurrent.atomic.AtomicInteger listRequests = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger contentRequests = new java.util.concurrent.atomic.AtomicInteger();
@@ -47,18 +48,24 @@ public final class FakeConfluence implements AutoCloseable {
             String response;
             int status = 200;
             if (path.equals("/rest/api/content")) {
-                Integer queuedStatus = listStatuses.poll();
-                if (queuedStatus != null) {
-                    status = queuedStatus;
-                    response = status == 200 ? listResponses.poll() : "{\"message\":\"error\"}";
-                    if (response == null) response = "{\"results\":[]}";
-                } else if (listErrorStatus != 0) {
-                    status = listErrorStatus;
-                    response = "{\"message\":\"error\"}";
+                if (listRedirect != null) {
+                    ex.getResponseHeaders().set("Location", listRedirect);
+                    status = 302;
+                    response = "";
                 } else {
-                    response = listResponses.poll();
-                    if (response == null) {
-                        response = "{\"results\":[]}";
+                    Integer queuedStatus = listStatuses.poll();
+                    if (queuedStatus != null) {
+                        status = queuedStatus;
+                        response = status == 200 ? listResponses.poll() : "{\"message\":\"error\"}";
+                        if (response == null) response = "{\"results\":[]}";
+                    } else if (listErrorStatus != 0) {
+                        status = listErrorStatus;
+                        response = "{\"message\":\"error\"}";
+                    } else {
+                        response = listResponses.poll();
+                        if (response == null) {
+                            response = "{\"results\":[]}";
+                        }
                     }
                 }
             } else {
@@ -82,9 +89,13 @@ public final class FakeConfluence implements AutoCloseable {
                 }
             }
             byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
-            ex.getResponseHeaders().set("Content-Type", "application/json");
-            ex.sendResponseHeaders(status, bytes.length);
-            ex.getResponseBody().write(bytes);
+            if (status != 302) {
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+            }
+            ex.sendResponseHeaders(status, status == 302 ? -1 : bytes.length);
+            if (status != 302) {
+                ex.getResponseBody().write(bytes);
+            }
         } catch (IOException ignored) {
             // тестовый сервер: ошибки записи не критичны
         } finally {
@@ -119,6 +130,10 @@ public final class FakeConfluence implements AutoCloseable {
 
     public void setListError(int status) {
         this.listErrorStatus = status;
+    }
+
+    public void setListRedirect(String location) {
+        this.listRedirect = location;
     }
 
     public String lastAuth() {
