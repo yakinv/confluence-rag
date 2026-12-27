@@ -70,7 +70,7 @@ The location, contents, and lifetime of the index database and the model files a
 
 - for `sync`: a summary report (added / updated / unchanged / removed / failed page counts) and, on failure, the failing Confluence request URL and HTTP status;
 - for the search commands: the matching results (title, URL, page ID, version, heading path, score, chunk text) or an error message;
-- for the MCP server: startup mode (hybrid or full-text), a warning when the embedding model is missing or fails to load, and, on a failed tool call, the error message and stack trace.
+- for the MCP server: startup mode (hybrid or full-text), a warning when the embedding model is missing or fails to load, and, on a failed tool call, the error message. Initialization failures are printed as a compact exception type and root cause; full stack traces are not written to stderr.
 
 The **token is never logged**, and Confluence **response bodies are not logged**. Where stdout/stderr output is retained (for example, captured by the host process or a terminal) is determined by the environment in which the application is run, not by the application itself.
 

@@ -21,6 +21,7 @@ public final class FakeConfluence implements AutoCloseable {
 
     private final HttpServer server;
     private final Queue<String> listResponses = new ConcurrentLinkedQueue<>();
+    private final Queue<Integer> listStatuses = new ConcurrentLinkedQueue<>();
     private final Map<String, Object> content = new ConcurrentHashMap<>();
     private final Map<String, Queue<String>> childResponses = new ConcurrentHashMap<>();
     private volatile String lastAuth;
@@ -46,7 +47,12 @@ public final class FakeConfluence implements AutoCloseable {
             String response;
             int status = 200;
             if (path.equals("/rest/api/content")) {
-                if (listErrorStatus != 0) {
+                Integer queuedStatus = listStatuses.poll();
+                if (queuedStatus != null) {
+                    status = queuedStatus;
+                    response = status == 200 ? listResponses.poll() : "{\"message\":\"error\"}";
+                    if (response == null) response = "{\"results\":[]}";
+                } else if (listErrorStatus != 0) {
                     status = listErrorStatus;
                     response = "{\"message\":\"error\"}";
                 } else {
@@ -92,6 +98,10 @@ public final class FakeConfluence implements AutoCloseable {
 
     public void enqueueList(String json) {
         listResponses.add(json);
+    }
+
+    public void enqueueListStatus(int status) {
+        listStatuses.add(status);
     }
 
     /** Задает ответ на {@code GET /rest/api/content/{parentId}/child/page}. */

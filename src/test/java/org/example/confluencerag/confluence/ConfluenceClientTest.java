@@ -173,4 +173,25 @@ class ConfluenceClientTest {
         ConfluenceException e = assertThrows(ConfluenceException.class, () -> client.getPageContent(2L));
         assertFalse(e.getMessage().contains("secret-token-123"), "токен не должен попадать в сообщение об ошибке");
     }
+
+    @Test
+    void retriesTemporaryServerErrors() {
+        fake.enqueueListStatus(503);
+        fake.enqueueListStatus(429);
+        fake.enqueueListStatus(200);
+        fake.enqueueList("{\"results\":[]}");
+
+        assertTrue(client.listPages("SPC").isEmpty());
+        assertEquals(3, fake.listRequests());
+    }
+
+    @Test
+    void rejectsUnsafeBaseUrls() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new ConfluenceClient("file:///tmp/confluence", "token"));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ConfluenceClient("https://user:password@example.com", "token"));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ConfluenceClient("https://example.com?token=secret", "token"));
+    }
 }

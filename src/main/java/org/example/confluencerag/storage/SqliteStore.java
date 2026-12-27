@@ -22,6 +22,8 @@ import org.example.confluencerag.confluence.PageContent;
  */
 public final class SqliteStore implements AutoCloseable {
 
+    private static final int CURRENT_SCHEMA_VERSION = 1;
+
     private final Connection conn;
 
     public SqliteStore(String dbPath) {
@@ -71,6 +73,20 @@ public final class SqliteStore implements AutoCloseable {
     private void createSchema() throws SQLException {
         try (Statement st = conn.createStatement()) {
             st.execute("PRAGMA foreign_keys = ON;");
+            st.execute("PRAGMA busy_timeout = 5000;");
+            st.execute("PRAGMA journal_mode = WAL;");
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS schema_version (
+                      version INTEGER NOT NULL
+                    );
+                    """);
+            try (ResultSet rs = st.executeQuery("SELECT version FROM schema_version LIMIT 1")) {
+                if (!rs.next()) {
+                    st.executeUpdate("INSERT INTO schema_version(version) VALUES (" + CURRENT_SCHEMA_VERSION + ")");
+                } else if (rs.getInt(1) > CURRENT_SCHEMA_VERSION) {
+                    throw new SQLException("Неподдерживаемая версия схемы SQLite: " + rs.getInt(1));
+                }
+            }
             st.execute("""
                     CREATE TABLE IF NOT EXISTS pages (
                       page_id INTEGER PRIMARY KEY,

@@ -33,6 +33,8 @@ public final class ConfluenceClient implements AutoCloseable {
 
     /** Защита от бесконечного цикла пагинации. */
     private static final int MAX_PAGES = 1_000_000;
+    private static final int MAX_RETRIES = 3;
+    private static final long RETRY_BACKOFF_MILLIS = 250L;
 
     private final String baseUrl;
     private final String token;
@@ -65,6 +67,21 @@ public final class ConfluenceClient implements AutoCloseable {
         String u = url.trim();
         while (u.endsWith("/")) {
             u = u.substring(0, u.length() - 1);
+        }
+        URI parsed;
+        try {
+            parsed = URI.create(u);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Некорректный URL Confluence", e);
+        }
+        if (!("http".equalsIgnoreCase(parsed.getScheme())
+                || "https".equalsIgnoreCase(parsed.getScheme()))
+                || parsed.getHost() == null
+                || parsed.getHost().isBlank()
+                || parsed.getUserInfo() != null
+                || parsed.getQuery() != null
+                || parsed.getFragment() != null) {
+            throw new IllegalArgumentException("URL Confluence должен быть HTTP(S)-адресом без учётных данных и query");
         }
         return u;
     }
@@ -195,14 +212,24 @@ public final class ConfluenceClient implements AutoCloseable {
                 .header("Accept", "application/json")
                 .GET()
                 .build();
-        HttpResponse<String> response;
-        try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ConfluenceException("Прерван запрос к Confluence: " + url, 0, e);
-        } catch (IOException e) {
-            throw new ConfluenceException("Ошибка сети при запросе к Confluence: " + url, 0, e);
+        HttpResponse<String> response = null;
+        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            try {
+                response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ConfluenceException("Прерван запрос к Confluence: " + url, 0, e);
+            } catch (IOException e) {
+                if (attempt == MAX_RETRIES) {
+                    throw new ConfluenceException("Ошибка сети при запросе к Confluence: " + url, 0, e);
+                }
+                sleepBeforeRetry(attempt);
+                continue;
+            }
+            if (!isRetryable(response.statusCode()) || attempt == MAX_RETRIES) {
+                break;
+            }
+            sleepBeforeRetry(attempt);
         }
 
         int status = response.statusCode();
@@ -213,6 +240,19 @@ public final class ConfluenceClient implements AutoCloseable {
             return mapper.readTree(response.body());
         } catch (JacksonException e) {
             throw new ConfluenceException("Не удалось разобрать JSON-ответ Confluence: " + url, status, e);
+        }
+    }
+
+    private static boolean isRetryable(int status) {
+        return status == 429 || status == 502 || status == 503 || status == 504;
+    }
+
+    private static void sleepBeforeRetry(int attempt) {
+        try {
+            Thread.sleep(RETRY_BACKOFF_MILLIS * (1L << attempt));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ConfluenceException("Прервано ожидание повтора запроса к Confluence", 0, e);
         }
     }
 

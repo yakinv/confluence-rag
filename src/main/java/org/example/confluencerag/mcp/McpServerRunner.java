@@ -175,8 +175,8 @@ public final class McpServerRunner {
             try {
                 embeddingService = EmbeddingService.load(modelPath, tokenizerPath);
             } catch (Exception e) {
-                System.err.println("ПРЕДУПРЕЖДЕНИЕ: не удалось загрузить модель embeddings: " + e.getMessage());
-                e.printStackTrace(System.err);
+                System.err.println("ПРЕДУПРЕЖДЕНИЕ: не удалось загрузить модель embeddings: "
+                        + compactError(e));
                 System.err.println("MCP-сервер работает в режиме полнотекстового поиска (FTS5).");
                 return openFtsStore(config);
             }
@@ -192,8 +192,8 @@ public final class McpServerRunner {
                 System.err.println("MCP-сервер работает в режиме гибридного поиска (FTS5 + векторный).");
                 return new SearchComponents(hybridStore, hybridSearch, embeddingService, true);
             } catch (Exception e) {
-                System.err.println("Критическая ошибка хранилища при настройке векторного поиска: " + e.getMessage());
-                e.printStackTrace(System.err);
+                System.err.println("Критическая ошибка хранилища при настройке векторного поиска: "
+                        + compactError(e));
                 closeQuietly(embeddingService);
                 closeQuietly(hybridStore);
                 return new SearchComponents(null, null, null, false);
@@ -214,10 +214,21 @@ public final class McpServerRunner {
             SqliteStore store = new SqliteStore(config.getDbPath());
             return new SearchComponents(store, null, null, false);
         } catch (Exception e) {
-            System.err.println("Критическая ошибка хранилища: не удалось открыть базу данных: " + e.getMessage());
-            e.printStackTrace(System.err);
+            System.err.println("Критическая ошибка хранилища: не удалось открыть базу данных: "
+                    + compactError(e));
             return new SearchComponents(null, null, null, false);
         }
+    }
+
+    /** Возвращает краткую причину ошибки без многострочного stack trace. */
+    private static String compactError(Throwable error) {
+        Throwable root = error;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        String message = root.getMessage();
+        return root.getClass().getSimpleName()
+                + (message == null || message.isBlank() ? "" : ": " + message);
     }
 
     private static void closeQuietly(AutoCloseable closeable) {

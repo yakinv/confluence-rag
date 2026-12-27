@@ -169,8 +169,8 @@ class SynchronizerRollbackTest {
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
-        assertThrows(Exception.class, () -> failingSync.sync("SPC"),
-                "Ожидается исключение при обновлении FTS");
+        SyncReport report = failingSync.sync("SPC");
+        assertEquals(1, report.failed(), "Ошибка одной страницы должна попасть в отчёт");
         
         // 3. Проверяем, что данные не изменились (rollback)
         // FTS-таблица была удалена, но chunks и векторы должны остаться
@@ -208,8 +208,8 @@ class SynchronizerRollbackTest {
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
-        assertThrows(Exception.class, () -> failingSync.sync("SPC"),
-                "Ожидается исключение при сохранении векторов");
+        SyncReport report = failingSync.sync("SPC");
+        assertEquals(1, report.failed(), "Ошибка одной страницы должна попасть в отчёт");
         
         // 3. Проверяем, что данные не изменились (rollback)
         assertEquals(chunksBefore, countChunks(), "Количество chunks не должно измениться");
@@ -249,8 +249,8 @@ class SynchronizerRollbackTest {
         // При upsert страницы 1: deletePageVectors пропускает (vec_chunks отсутствует),
         // deletePageData + upsertPageRow + insertChunksAndGetIds выполняются,
         // но upsertVector падает — транзакция откатывается.
-        assertThrows(Exception.class, () -> failingSync.sync("SPC"),
-                "Ожидается исключение при сохранении векторов");
+        SyncReport report = failingSync.sync("SPC");
+        assertEquals(2, report.failed(), "Ошибки страниц должны попасть в отчёт");
         
         // 3. Проверяем, что данные не изменились (rollback)
         assertEquals(chunksBefore, countChunks(), "Количество chunks не должно измениться");
@@ -282,7 +282,8 @@ class SynchronizerRollbackTest {
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
-        assertThrows(Exception.class, () -> failingSync.sync("SPC"));
+        SyncReport report = failingSync.sync("SPC");
+        assertEquals(1, report.failed(), "Ошибка страницы должна попасть в отчёт");
         
         // 3. Проверяем, что соединение всё ещё работает
         // Восстанавливаем FTS-таблицу
@@ -298,9 +299,9 @@ class SynchronizerRollbackTest {
         
         Synchronizer workingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
-        SyncReport report = workingSync.sync("SPC");
+        SyncReport workingReport = workingSync.sync("SPC");
         
-        assertTrue(report.listComplete(), "Синхронизация должна завершиться успешно");
+        assertTrue(workingReport.listComplete(), "Синхронизация должна завершиться успешно");
         assertEquals(2, store.existingPages().size(), "Должно быть две страницы");
     }
 
@@ -329,7 +330,8 @@ class SynchronizerRollbackTest {
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
-        assertThrows(Exception.class, () -> failingSync.sync("SPC"));
+        SyncReport report = failingSync.sync("SPC");
+        assertEquals(1, report.failed(), "Ошибка страницы должна попасть в отчёт");
         
         // 3. Проверяем, что исходные данные сохранились
         assertEquals(chunksBefore, countChunks(), "Количество chunks не должно измениться");

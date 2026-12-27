@@ -21,6 +21,7 @@ import org.example.confluencerag.parse.Parser;
 import org.example.confluencerag.embed.EmbeddingService;
 import org.example.confluencerag.storage.PageMeta;
 import org.example.confluencerag.storage.SqliteStore;
+import org.example.confluencerag.storage.StorageException;
 import org.example.confluencerag.storage.VectorStore;
 
 /**
@@ -144,8 +145,14 @@ public final class Synchronizer {
                 }
             } catch (ConfluenceException e) {
                 if (e.isNotFound()) {
-                    deletePageWithVectors(ref.id());
-                    removed++;
+                    try {
+                        deletePageWithVectors(ref.id());
+                        removed++;
+                    } catch (StorageException storageError) {
+                        failed++;
+                        LOG.log(Level.WARNING, "Не удалось удалить отсутствующую страницу " + ref.id()
+                                + " из индекса: " + storageError.getMessage());
+                    }
                 } else {
                     failed++;
                     LOG.log(Level.WARNING, "Не удалось загрузить страницу " + ref.id()
@@ -155,14 +162,24 @@ public final class Synchronizer {
                 failed++;
                 LOG.log(Level.WARNING, "Не удалось разобрать страницу " + ref.id()
                         + ": " + e.getMessage());
+            } catch (StorageException e) {
+                failed++;
+                LOG.log(Level.WARNING, "Не удалось сохранить страницу " + ref.id()
+                        + "; прежняя версия индекса сохранена: " + e.getMessage());
             }
         }
 
         // Удаление отсутствующих — только после успешно полученного полного списка.
         for (Long id : existing.keySet()) {
             if (!remoteIds.contains(id)) {
-                deletePageWithVectors(id);
-                removed++;
+                try {
+                    deletePageWithVectors(id);
+                    removed++;
+                } catch (StorageException e) {
+                    failed++;
+                    LOG.log(Level.WARNING, "Не удалось удалить страницу " + id
+                            + " из индекса: " + e.getMessage());
+                }
             }
         }
 

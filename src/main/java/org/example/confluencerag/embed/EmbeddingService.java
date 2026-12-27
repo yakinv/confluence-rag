@@ -133,17 +133,13 @@ public final class EmbeddingService implements AutoCloseable {
         tokenTypeIdsBuffer.rewind();
 
         try {
-            OnnxTensor inputIdsTensor = OnnxTensor.createTensor(env, inputIdsBuffer, shape);
-            OnnxTensor attentionMaskTensor = OnnxTensor.createTensor(env, attentionMaskBuffer, shape);
-            OnnxTensor tokenTypeIdsTensor = OnnxTensor.createTensor(env, tokenTypeIdsBuffer, shape);
-
-            Map<String, OnnxTensor> inputs = Map.of(
-                    "input_ids", inputIdsTensor,
-                    "attention_mask", attentionMaskTensor,
-                    "token_type_ids", tokenTypeIdsTensor
-            );
-
-            try (Result result = session.run(inputs)) {
+            try (OnnxTensor inputIdsTensor = OnnxTensor.createTensor(env, inputIdsBuffer, shape);
+                 OnnxTensor attentionMaskTensor = OnnxTensor.createTensor(env, attentionMaskBuffer, shape);
+                 OnnxTensor tokenTypeIdsTensor = OnnxTensor.createTensor(env, tokenTypeIdsBuffer, shape);
+                 Result result = session.run(Map.of(
+                         "input_ids", inputIdsTensor,
+                         "attention_mask", attentionMaskTensor,
+                         "token_type_ids", tokenTypeIdsTensor))) {
                 // Получаем last_hidden_state: [1, seq_len, hidden_size]
                 OnnxTensor outputTensor = (OnnxTensor) result.get(0);
                 float[][][] output = (float[][][]) outputTensor.getValue();
