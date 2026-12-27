@@ -255,6 +255,106 @@ class SynchronizerTransactionTest {
         assertEquals(0, countVectors(), "Все векторы должны быть удалены");
     }
 
+    @Test
+    void pageUpdateLeavesNoOrphanVectors() throws Exception {
+        // Регрессионный тест: при обновлении страницы старые векторы
+        // должны быть удалены ДО удаления chunks, иначе остаются сиротские векторы.
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>старая версия</p>"));
+        synchronizer.sync("SPC");
+
+        int vectorsBefore = countVectors();
+        assertTrue(vectorsBefore > 0, "Должны быть векторы после первого sync");
+
+        // Обновление страницы
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>новая версия с другим текстом</p>"));
+        synchronizer.sync("SPC");
+
+        // Прямая проверка: нет сиротских векторов (chunk_id в vec_chunks без соответствующего chunk)
+        // Используем существующее соединение, так как vec_chunks — виртуальная таблица (нужен модуль vec0)
+        int orphanVectors;
+        try (Statement st = store.getConnection().createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT COUNT(*) FROM vec_chunks v WHERE v.chunk_id NOT IN (SELECT chunk_id FROM chunks)")) {
+            orphanVectors = rs.next() ? rs.getInt(1) : 0;
+        }
+        assertEquals(0, orphanVectors, "Сиротских векторов быть не должно");
+
+        // Количество векторов соответствует количеству chunks
+        assertEquals(countChunksSafe(), countVectors(), "Векторы должны соответствовать chunks");
+    }
+
+    // ── Переключение режимов ──────────────────────────────────────────────
+
+    @Test
+    void hybridToFtsOnlyKeepsVectors() throws Exception {
+        // 1. Индексация в гибридном режиме
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>содержимое</p>"));
+        synchronizer.sync("SPC");
+
+        int vectorsAfterHybrid = countVectors();
+        assertTrue(vectorsAfterHybrid > 0, "Должны быть векторы после гибридной индексации");
+
+        // 2. Переключение на FTS-only (Synchronizer без EmbeddingService)
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        Synchronizer ftsOnly = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()));
+        SyncReport report = ftsOnly.sync("SPC");
+
+        assertEquals(1, report.unchanged(), "Страница должна быть unchanged");
+
+        // 3. Векторы остаются в базе (не используются, но не мешают)
+        assertEquals(vectorsAfterHybrid, countVectors(), "Векторы должны остаться в базе");
+        assertEquals(countChunksSafe(), countVectors(), "Векторы соответствуют chunks");
+    }
+
+    @Test
+    void ftsOnlyToHybridDoesNotCreateVectorsForUnchangedPages() throws Exception {
+        // 1. Индексация в FTS-only режиме (Synchronizer без EmbeddingService)
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>содержимое</p>"));
+        Synchronizer ftsOnly = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()));
+        ftsOnly.sync("SPC");
+
+        assertEquals(0, countVectors(), "В FTS-only режиме векторов быть не должно");
+        assertTrue(countChunksSafe() > 0, "Chunks должны быть");
+
+        // 2. Переключение на гибридный режим
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.unchanged(), "Страница должна быть unchanged");
+
+        // 3. Векторы НЕ создаются для unchanged-страниц (ограничение архитектуры:
+        //    синхронизация не отслеживает наличие векторов, только версию страницы).
+        //    Для получения векторов нужно обновить версию страницы или пересоздать индекс.
+        assertEquals(0, countVectors(), "Векторы не создаются для unchanged-страниц");
+    }
+
+    @Test
+    void ftsOnlyToHybridCreatesVectorsOnVersionBump() throws Exception {
+        // 1. Индексация в FTS-only режиме
+        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        fake.setContent("1", contentJson(1, "Первая", 1, "<p>содержимое</p>"));
+        Synchronizer ftsOnly = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()));
+        ftsOnly.sync("SPC");
+
+        assertEquals(0, countVectors(), "В FTS-only режиме векторов быть не должно");
+
+        // 2. Переключение на гибридный режим + bump версии → страница обновляется
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>обновлённое содержимое</p>"));
+        SyncReport report = synchronizer.sync("SPC");
+
+        assertEquals(1, report.updated(), "Страница должна быть updated");
+
+        // 3. Векторы созданы при обновлении
+        int vectors = countVectors();
+        assertTrue(vectors > 0, "Векторы должны быть созданы при обновлении в гибридном режиме");
+        assertEquals(countChunksSafe(), vectors, "Векторы соответствуют chunks");
+    }
+
     /**
      * Безопасный подсчёт chunks (без исключения, если таблица не существует).
      */

@@ -134,12 +134,8 @@ public final class Synchronizer {
                 List<ParsedBlock> blocks = parser.parse(content.bodyStorage());
                 List<Chunk> chunks = chunker.chunk(blocks);
                 
-                // Сохраняем chunks и генерируем embeddings в одной транзакции
-                if (embeddingService != null && vectorStore != null) {
-                    upsertPageWithVectors(content, chunks);
-                } else {
-                    store.upsertPage(content, chunks);
-                }
+                // Сохраняем chunks (и векторы, если доступен гибридный режим) в одной транзакции
+                upsertPage(content, chunks);
                 
                 if (oldVersion == null) {
                     added++;
@@ -201,58 +197,65 @@ public final class Synchronizer {
     }
 
     /**
-     * Сохраняет страницу с chunks и векторами в одной транзакции.
-     * При ошибке транзакция откатывается — прежний индекс сохраняется.
+     * Сохраняет страницу с chunks (и векторами, если доступен гибридный режим)
+     * в одной транзакции. При ошибке транзакция откатывается — прежний индекс сохраняется.
+     *
+     * <p>Порядок важен: векторы удаляются <b>до</b> chunks, потому что
+     * {@code deleteVectorsForPage} ищет {@code chunk_id} через таблицу {@code chunks}.
+     * Если сначала удалить chunks, старые векторы останутся «бесхозными».
+     *
+     * <p>Векторы удаляются в обоих режимах (FTS5 и гибридном), чтобы переход между
+     * режимами не оставлял несогласованные векторные данные.
      */
-    private void upsertPageWithVectors(PageContent page, List<Chunk> chunks) {
-        VectorStore vectorStore = new VectorStore(store.getConnection(), 384);
-        
-        // Начинаем транзакцию
+    private void upsertPage(PageContent page, List<Chunk> chunks) {
         store.beginTransaction();
         try {
-            // 1. Удаляем старые данные страницы
+            // 1. Сначала удаляем векторы (пока chunks ещё существуют).
+            //    В режиме без sqlite-vec таблица vec_chunks может отсутствовать —
+            //    тогда ничего не удаляем.
+            deletePageVectors(page.id());
+            // 2. Удаляем старые chunks и FTS-записи.
             store.deletePageData(page.id());
-            vectorStore.deleteVectorsForPage(page.id());
-            
-            // 2. Сохраняем страницу
+            // 3. Сохраняем страницу.
             store.upsertPageRow(page);
-            
-            // 3. Вставляем chunks и FTS
+            // 4. Вставляем chunks и FTS.
             List<Long> chunkIds = store.insertChunksAndGetIds(page, chunks);
-            
-            // 4. Генерируем embeddings и сохраняем векторы
-            for (int i = 0; i < chunks.size(); i++) {
-                float[] embedding = embeddingService.embedDocument(chunks.get(i).text());
-                vectorStore.upsertVector(chunkIds.get(i), embedding);
+            // 5. Генерируем embeddings и сохраняем векторы (только в гибридном режиме).
+            if (embeddingService != null && vectorStore != null) {
+                for (int i = 0; i < chunks.size(); i++) {
+                    float[] embedding = embeddingService.embedDocument(chunks.get(i).text());
+                    vectorStore.upsertVector(chunkIds.get(i), embedding);
+                }
             }
-            
-            // 5. Коммитим
+            // 6. Коммитим.
             store.commitTransaction();
         } catch (Exception e) {
-            // Откатываем при любой ошибке
             store.rollbackTransaction();
             if (e instanceof RuntimeException re) {
                 throw re;
             }
-            throw new RuntimeException("Не удалось сохранить страницу с векторами: " + page.id(), e);
+            throw new RuntimeException("Не удалось сохранить страницу: " + page.id(), e);
         }
     }
 
     /**
      * Удаляет страницу с chunks и векторами в одной транзакции.
+     *
+     * <p>Порядок важен: векторы удаляются <b>до</b> chunks, потому что
+     * {@code deleteVectorsForPage} ищет {@code chunk_id} через таблицу {@code chunks}.
      */
     private void deletePageWithVectors(long pageId) {
         store.beginTransaction();
         try {
-            // Удаляем векторы (если векторное хранилище доступно)
-            if (vectorStore != null) {
-                vectorStore.deleteVectorsForPage(pageId);
-            }
-            // Удаляем chunks и FTS
+            // 1. Сначала удаляем векторы (пока chunks ещё существуют).
+            //    В режиме без sqlite-vec таблица vec_chunks может отсутствовать —
+            //    тогда ничего не удаляем.
+            deletePageVectors(pageId);
+            // 2. Удаляем chunks и FTS.
             store.deletePageData(pageId);
-            // Удаляем страницу
+            // 3. Удаляем страницу.
             store.deletePageRow(pageId);
-            // Коммитим
+            // 4. Коммитим.
             store.commitTransaction();
         } catch (Exception e) {
             store.rollbackTransaction();
@@ -261,5 +264,18 @@ public final class Synchronizer {
             }
             throw new RuntimeException("Не удалось удалить страницу: " + pageId, e);
         }
+    }
+
+    /**
+     * Удаляет векторы страницы, если таблица {@code vec_chunks} существует.
+     * В режиме без sqlite-vec таблица может отсутствовать — тогда ничего не делаем.
+     *
+     * <p>Важно: нужно вызывать <b>до</b> удаления chunks страницы.
+     */
+    private void deletePageVectors(long pageId) {
+        VectorStore vs = vectorStore != null
+                ? vectorStore
+                : new VectorStore(store.getConnection(), 384);
+        vs.deleteVectorsForPageIfPresent(pageId);
     }
 }

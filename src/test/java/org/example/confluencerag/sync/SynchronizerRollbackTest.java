@@ -202,14 +202,14 @@ class SynchronizerRollbackTest {
         fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
         fake.setContent("1", contentJson(1, "Первая", 2, "<p>новый текст</p>"));
         
-        // Удаляем vec_chunks таблицу — deleteVectorsForPage упадёт
+        // Удаляем vec_chunks таблицу — upsertVector упадёт (таблица не существует)
         dropTable("vec_chunks");
         
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
         assertThrows(Exception.class, () -> failingSync.sync("SPC"),
-                "Ожидается исключение при удалении векторов");
+                "Ожидается исключение при сохранении векторов");
         
         // 3. Проверяем, что данные не изменились (rollback)
         assertEquals(chunksBefore, countChunks(), "Количество chunks не должно измениться");
@@ -235,23 +235,28 @@ class SynchronizerRollbackTest {
         assertTrue(chunksBefore > 0, "Должны быть chunks");
         assertTrue(vectorsBefore > 0, "Должны быть векторы");
         
-        // 2. Удаляем вторую страницу, но vec_chunks таблица повреждена
-        fake.enqueueList(listJson(pageJson(1, "Первая", 1)));
+        // 2. Повторная синхронизация с обновлённым контентом, но vec_chunks повреждена
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2), pageJson(2, "Вторая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "<p>первая v2</p>"));
+        fake.setContent("2", contentJson(2, "Вторая", 2, "<p>вторая v2</p>"));
         
-        // Удаляем vec_chunks таблицу — deleteVectorsForPage упадёт
+        // Удаляем vec_chunks таблицу — upsertVector упадёт (таблица не существует)
         dropTable("vec_chunks");
         
         Synchronizer failingSync = new Synchronizer(client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
                 embeddingService, vectorStore);
         
+        // При upsert страницы 1: deletePageVectors пропускает (vec_chunks отсутствует),
+        // deletePageData + upsertPageRow + insertChunksAndGetIds выполняются,
+        // но upsertVector падает — транзакция откатывается.
         assertThrows(Exception.class, () -> failingSync.sync("SPC"),
-                "Ожидается исключение при удалении векторов");
+                "Ожидается исключение при сохранении векторов");
         
         // 3. Проверяем, что данные не изменились (rollback)
         assertEquals(chunksBefore, countChunks(), "Количество chunks не должно измениться");
         assertEquals(ftsBefore, countFts(), "Количество FTS-записей не должно измениться");
         
-        // Обе страницы должны остаться
+        // Обе страницы должны остаться с прежними версиями
         assertEquals(2, store.existingPages().size(), "Обе страницы должны остаться");
     }
 

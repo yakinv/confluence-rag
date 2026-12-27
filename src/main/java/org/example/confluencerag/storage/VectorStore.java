@@ -113,6 +113,10 @@ public final class VectorStore {
 
     /**
      * Удаляет все векторы для страницы.
+     *
+     * <p>Важно: метод ищет {@code chunk_id} через таблицу {@code chunks}, поэтому
+     * его нужно вызывать <b>до</b> удаления chunks страницы — иначе старые векторы
+     * останутся «бесхозными».
      */
     public void deleteVectorsForPage(long pageId) {
         try (PreparedStatement del = conn.prepareStatement(
@@ -121,6 +125,34 @@ public final class VectorStore {
             del.executeUpdate();
         } catch (SQLException e) {
             throw new StorageException("Не удалось удалить векторы для страницы " + pageId, e);
+        }
+    }
+
+    /**
+     * Проверяет, существует ли таблица {@code vec_chunks}.
+     *
+     * <p>В режиме без sqlite-vec (FTS5) таблица может отсутствовать — тогда
+     * операции с векторами выполнять не нужно.
+     */
+    public boolean hasVectorTable() {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_chunks'")) {
+            return rs.next();
+        } catch (SQLException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Удаляет все векторы для страницы, если таблица {@code vec_chunks} существует.
+     * В режиме без sqlite-vec таблица может отсутствовать — тогда метод ничего не делает.
+     *
+     * <p>Важно: нужно вызывать <b>до</b> удаления chunks страницы.
+     */
+    public void deleteVectorsForPageIfPresent(long pageId) {
+        if (hasVectorTable()) {
+            deleteVectorsForPage(pageId);
         }
     }
 
