@@ -91,23 +91,20 @@ public final class Main {
             embeddingService = null;
         }
 
-        // Определяем, нужен ли sqlite-vec
-        String dllPath = embeddingService != null ? config.getSqliteVecDll() : null;
-        
-        try (ConfluenceClient client = new ConfluenceClient(config.getBaseUrl(), config.getToken());
-             SqliteStore store = new SqliteStore(config.getDbPath(), dllPath);
-             EmbeddingService emb = embeddingService) {
+        try (EmbeddingService emb = embeddingService;
+             ConfluenceClient client = new ConfluenceClient(config.getBaseUrl(), config.getToken());
+             SqliteStore store = SqliteStore.openForSync(config.getDbPath(), config.getSqliteVecDll(), emb != null)) {
             
             // Создаём VectorStore, если нужен
             VectorStore vectorStore = null;
-            if (embeddingService != null) {
-                store.createVectorSchema(embeddingService.getEmbeddingDimension());
-                vectorStore = new VectorStore(store.getConnection(), embeddingService.getEmbeddingDimension());
+            if (emb != null) {
+                store.createVectorSchema(emb.getEmbeddingDimension());
+                vectorStore = new VectorStore(store.getConnection(), emb.getEmbeddingDimension());
             }
             
             Synchronizer synchronizer = new Synchronizer(
                     client, store, new Parser(), new Chunker(new ApproximateTokenCounter()),
-                    embeddingService, vectorStore);
+                    emb, vectorStore);
             SyncReport report = synchronizer.sync(config.getSpaceKey(), config.getRootPageIds());
             if (!report.listComplete()) {
                 System.err.println("Синхронизация не завершена: " + report.error());
@@ -182,7 +179,7 @@ public final class Main {
             }
         }
 
-        ConfluenceRagConfig config = new ConfluenceRagConfig(environment);
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(environment);
         String dbPath = config.getDbPath();
         
         if (!new java.io.File(dbPath).isFile()) {
@@ -237,7 +234,7 @@ public final class Main {
             }
         }
 
-        ConfluenceRagConfig config = new ConfluenceRagConfig(environment);
+        ConfluenceRagConfig config = ConfluenceRagConfig.forLocalSearch(environment);
         String dbPath = config.getDbPath();
         
         if (!new java.io.File(dbPath).isFile()) {

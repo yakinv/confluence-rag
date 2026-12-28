@@ -81,9 +81,10 @@ class ConfluenceRagConfigTest {
     @Test
     void rejectsInvalidRootPageId() {
         Map<String, String> env = validEnv();
-        env.put(ConfluenceRagConfig.ENV_ROOT_PAGES, "101,abc");
-
-        assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env));
+        for (String invalid : new String[]{"101,abc", ",,,", ",101", "101,", "101, ,202", "0", "-1"}) {
+            env.put(ConfluenceRagConfig.ENV_ROOT_PAGES, invalid);
+            assertThrows(ConfluenceRagConfig.ConfigException.class, () -> new ConfluenceRagConfig(env), invalid);
+        }
     }
 
     @Test

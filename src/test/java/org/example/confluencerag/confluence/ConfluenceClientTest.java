@@ -309,18 +309,66 @@ class ConfluenceClientTest {
     }
 
     @Test
+    void requestsRequiredChildMetadata() {
+        assertTrue(client.listDescendantPages(10L).isEmpty());
+        assertTrue(fake.childQueries().getFirst().contains("expand=version,space"));
+    }
+
+    @Test
     void followsChildPaginationViaNextLink() {
         fake.enqueueChildren("10", """
                 {"results":[{"id":"20","title":"A","version":{"number":1},"space":{"key":"SPC"}}],
                  "_links":{"next":"/rest/api/content/10/child/page?limit=200&start=200"}}
                 """);
         fake.enqueueChildren("10", """
-                {"results":[{"id":"21","title":"B","version":{"number":1},"space":{"key":"SPC"}}]}
+                {"results":[{"id":"21","title":"B","version":{"number":1},"space":{"key":"SPC"}}],
+                 "_links":{"next":"/rest/api/content/10/child/page?expand=version&start=400"}}
                 """);
+        fake.enqueueChildren("10", "{\"results\":[]}");
 
         List<PageRef> descendants = client.listDescendantPages(10L);
 
         assertEquals(List.of(20L, 21L), descendants.stream().map(PageRef::id).toList());
+        assertTrue(fake.childQueries().get(1).contains("start=200"));
+        assertTrue(fake.childQueries().get(2).contains("start=400"));
+        assertTrue(fake.childQueries().stream().allMatch(query -> query.contains("expand=version,space")));
+    }
+
+    @Test
+    void rejectsMalformedContentWithoutExposingResponseOrCause() {
+        String valid = """
+                {"id":"1","title":"BODY_MARK","space":{"key":"SPC"},"version":{"number":1},
+                 "body":{"storage":{"value":""}}}
+                """;
+        for (String invalid : List.of("null", "[]", "BODY_MARK", valid.replace("\"id\":\"1\",", ""),
+                valid.replace("\"1\"", "\"0\""), valid.replace("\"1\"", "\"2\""),
+                valid.replace("\"version\":{\"number\":1},", ""),
+                valid.replace("\"number\":1", "\"number\":2147483648"),
+                valid.replace("\"number\":1", "\"number\":1.5"),
+                valid.replace("\"number\":1", "\"number\":\"1\""),
+                valid.replace("\"title\":\"BODY_MARK\",", ""),
+                valid.replace("\"BODY_MARK\"", "true"), valid.replace("\"BODY_MARK\"", "\"  \""),
+                valid.replace("\"space\":{\"key\":\"SPC\"},", ""),
+                valid.replace("\"SPC\"", "null"), valid.replace("\"SPC\"", "123"))) {
+            fake.setContent("1", invalid);
+            ConfluenceException e = assertThrows(ConfluenceException.class, () -> client.getPageContent(1));
+            assertEquals(200, e.httpStatus());
+            assertTrue(e.getMessage().contains("GET /rest/api/content/{id}"));
+            assertFalse(e.getMessage().contains("BODY_MARK"));
+            assertNull(e.getCause());
+        }
+    }
+
+    @Test
+    void childPaginationRejectsForeignOriginWithoutLeakingLink() {
+        fake.enqueueChildren("1", """
+                {"results":[],"_links":{"next":"https://other.invalid/private?key=QUERY_MARK"}}
+                """);
+        ConfluenceException e = assertThrows(ConfluenceException.class, () -> client.listDescendantPages(1));
+        assertTrue(e.getMessage().contains("origin"));
+        assertTrue(e.getMessage().contains("GET /rest/api/content/{id}/child/page"));
+        assertFalse(e.getMessage().contains("QUERY_MARK"));
+        assertNull(e.getCause());
     }
 
     @Test

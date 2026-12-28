@@ -26,9 +26,21 @@
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
+        <test.tags>!local-index</test.tags>
+        <test.reports>${project.build.directory}/surefire-reports</test.reports>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     </properties>
+
+    <profiles>
+        <profile>
+            <id>local-index</id>
+            <properties>
+                <test.tags>local-index</test.tags>
+                <test.reports>${project.build.directory}/local-index-reports</test.reports>
+            </properties>
+        </profile>
+    </profiles>
 
     <dependencies>
         <!-- Локальное хранилище индекса (SQLite + FTS5) -->
@@ -85,6 +97,10 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.2</version>
+                <configuration>
+                    <groups>${test.tags}</groups>
+                    <reportsDirectory>${test.reports}</reportsDirectory>
+                </configuration>
             </plugin>
             <!-- Исполняемый jar с точкой входа (CLI: sync / search) -->
             <plugin>

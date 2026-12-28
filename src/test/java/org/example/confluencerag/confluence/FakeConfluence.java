@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +26,7 @@ public final class FakeConfluence implements AutoCloseable {
     private final Map<String, Object> content = new ConcurrentHashMap<>();
     private final Map<String, Queue<String>> childResponses = new ConcurrentHashMap<>();
     private volatile String lastAuth;
+    private final Queue<String> childQueries = new ConcurrentLinkedQueue<>();
     private volatile String listRedirect;
     private volatile int listErrorStatus = 0;
     private final java.util.concurrent.atomic.AtomicInteger listRequests = new java.util.concurrent.atomic.AtomicInteger();
@@ -56,7 +58,7 @@ public final class FakeConfluence implements AutoCloseable {
                     Integer queuedStatus = listStatuses.poll();
                     if (queuedStatus != null) {
                         status = queuedStatus;
-                        response = status == 200 ? listResponses.poll() : "{\"message\":\"error\"}";
+                        response = status == 200 ? listResponses.poll() : "{\"message\":\"BODY_MARK\"}";
                         if (response == null) response = "{\"results\":[]}";
                     } else if (listErrorStatus != 0) {
                         status = listErrorStatus;
@@ -72,9 +74,15 @@ public final class FakeConfluence implements AutoCloseable {
                 String rest = path.substring("/rest/api/content/".length());
                 int childIdx = rest.indexOf("/child/page");
                 if (childIdx > 0) {
-                    // Список дочерних страниц: очередь заранее заданных ответов по ID родителя.
-                    Queue<String> q = childResponses.get(rest.substring(0, childIdx));
-                    response = (q == null || q.isEmpty()) ? "{\"results\":[]}" : q.poll();
+                    String query = ex.getRequestURI().getQuery();
+                    if (query == null || !List.of(query.split("&")).contains("expand=version,space")) {
+                        status = 400;
+                        response = "{\"message\":\"missing expand\"}";
+                    } else {
+                        childQueries.add(query);
+                        Queue<String> q = childResponses.get(rest.substring(0, childIdx));
+                        response = (q == null || q.isEmpty()) ? "{\"results\":[]}" : q.poll();
+                    }
                 } else {
                     Object v = content.get(rest);
                     if (v instanceof Integer i) {
@@ -134,6 +142,10 @@ public final class FakeConfluence implements AutoCloseable {
 
     public void setListRedirect(String location) {
         this.listRedirect = location;
+    }
+
+    public List<String> childQueries() {
+        return List.copyOf(childQueries);
     }
 
     public String lastAuth() {

@@ -5,6 +5,7 @@ import org.example.confluencerag.storage.SearchResult;
 import org.example.confluencerag.storage.SqliteStore;
 import org.example.confluencerag.storage.VectorStore;
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -14,6 +15,7 @@ import java.util.List;
 /**
  * Проверка качества гибридного поиска: детальный вывод результатов.
  */
+@Tag("local-index")
 class HybridSearchQualityCheckTest {
 
     private static final String DLL_PATH = "models/sqlite-vec/vec0.dll";

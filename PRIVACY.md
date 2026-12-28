@@ -49,9 +49,9 @@ Depending on the requested operation, the application returns matching chunks wi
 
 - The application authenticates to Confluence using the **user's** Personal Access Token (PAT), supplied via the `CONFLUENCE_TOKEN` environment variable.
 - The token is read from the environment at startup, held **in memory** for the lifetime of the process, and sent as an `Authorization: Bearer …` header on each Confluence REST request.
-- The token is **not** written to disk, **not** logged, and **not** transmitted anywhere other than the configured Confluence instance. Error messages and diagnostics contain only the request URL, which carries no secrets.
+- The application does not persist or log the token. It checks the origin of pagination links before sending the next request. HTTP diagnostics use fixed route templates and omit the host, full URI, query parameters, pagination link values, headers, request and response bodies, and underlying exception messages.
 - The application issues **read-only** Confluence REST calls only: listing pages (`GET /rest/api/content`, `GET /rest/api/content/{id}/child/page`) and reading page content (`GET /rest/api/content/{id}`). It never creates, updates, or deletes Confluence content.
-- Only the documentation space configured via `CONFLUENCE_DOCUMENTATION_SPACE_KEY` (or the explicitly configured root pages within that space) is read. Pages of other spaces are not indexed.
+- The index is limited to `CONFLUENCE_DOCUMENTATION_SPACE_KEY` and any configured roots. A root lookup or a page fetch after a move can return content from a different space. The application checks the space before processing that content. An unexpected root or list entry stops synchronization before index changes. A move confirmed when fetching a listed page schedules removal of its old local data.
 
 ## 5. Local storage
 
@@ -68,9 +68,11 @@ The location, contents, and lifetime of the index database and the model files a
 
 **Logging.** The application has no logging framework and writes **no log files to disk**. Diagnostic output goes to **stdout** (results and reports) and **stderr** (warnings, errors, and MCP diagnostics — required because stdout is reserved for the MCP JSON-RPC transport). Logged information includes:
 
-- for `sync`: a summary report (added / updated / unchanged / removed / failed page counts) and, on failure, the failing Confluence request URL and HTTP status;
+- for `sync`, a summary of added, updated, unchanged, removed and failed pages. HTTP failures include the method, a route template, an error category and the status when available. Page-level warnings may include the numeric page ID.
 - for the search commands: the matching results (title, URL, page ID, version, heading path, score, chunk text) or an error message;
 - for the MCP server: startup mode (hybrid or full-text), a warning when the embedding model is missing or fails to load, and, on a failed tool call, the error message. Initialization failures are printed as a compact exception type and root cause; full stack traces are not written to stderr.
+
+**Developer diagnostics.** The default Maven test suite uses isolated test data. The optional `local-index` profile reads `data/index.db` and prints page titles and excerpts. Maven captures this output in `target/local-index-reports/`. Keep the console output and reports private. Older builds may also contain excerpts in `target/surefire-reports/`.
 
 The **token is never logged**, and Confluence **response bodies are not logged**. Where stdout/stderr output is retained (for example, captured by the host process or a terminal) is determined by the environment in which the application is run, not by the application itself.
 
@@ -98,8 +100,8 @@ The following protections are present in the implementation:
 
 - The Confluence base URL is normalized and validated; the PAT is transmitted only as a `Bearer` header to the configured Confluence instance and is never logged or persisted.
 - Input validation is applied to tool arguments: `query` must be a non-empty string, `limit` must be an integer from 1 to 20, and unknown properties are rejected by the MCP SDK validator before the handler runs.
-- Only the configured documentation space (or configured root pages within it) is indexed; pages of other spaces are not read.
-- Synchronization writes to the local index inside a transaction with rollback on failure, so a failed sync does not leave a partially updated index.
+- Indexing is limited to the configured documentation space and, when specified, its configured roots and their descendants. Checking a root or a page that moved can require reading a page from another space. Its content is excluded from indexing.
+- Each page update or deletion runs in its own local transaction. A rollback restores that page’s prior state. Changes already committed for other pages remain in the index.
 - No secrets are committed to the repository; the token is supplied at runtime via the environment, and the real run scripts containing it are excluded from Git.
 
 This project does not implement, and this policy does not promise, encryption at rest, data anonymization, or automatic deletion, because none of these are part of the implementation.

@@ -174,6 +174,90 @@ class SynchronizerTransactionTest {
         return rows;
     }
 
+    private record Snapshot(int version, List<String> chunks, List<String> fts, Map<Long, String> vectors) {}
+
+    private Snapshot firstPage() throws Exception {
+        int version = store.existingPages().stream().filter(p -> p.pageId() == 1).findFirst().orElseThrow().version();
+        return new Snapshot(version, chunkSnapshot(1), ftsSnapshot(1), vectorSnapshot(1));
+    }
+
+    private Snapshot seedFirstPage() throws Exception {
+        fake.enqueueList(listJson(pageJson(1, "Page", 1)));
+        fake.setContent("1", contentJson(1, "Page", 1, "<p>original</p>"));
+        assertEquals(1, synchronizer.sync("SPC").added());
+        Snapshot before = firstPage();
+        assertFalse(before.chunks().isEmpty());
+        assertFalse(before.fts().isEmpty());
+        assertFalse(before.vectors().isEmpty());
+        return before;
+    }
+
+    @Test
+    void staleContentCannotOverwriteOrRemoveIndexedPage() throws Exception {
+        fake.enqueueList(listJson(pageJson(1, "Page", 2)));
+        fake.setContent("1", contentJson(1, "Page", 2, "<p>original</p>"));
+        assertEquals(1, synchronizer.sync("SPC").added());
+        Snapshot before = firstPage();
+        assertFalse(before.vectors().isEmpty());
+
+        for (String space : List.of("SPC", "OTHER")) {
+            fake.enqueueList(listJson(pageJson(1, "Page", 3)));
+            fake.setContent("1", contentJson(1, "Page", 1, "<p>stale</p>").replace("SPC", space));
+            assertEquals(new SyncReport(0, 0, 0, 0, 1, true, null), synchronizer.sync("SPC"));
+            assertEquals(before, firstPage());
+        }
+
+        // Даже согласованные ответы списка и содержимого могут отставать от индекса.
+        fake.enqueueList(listJson(pageJson(1, "Page", 1)));
+        fake.setContent("1", contentJson(1, "Page", 1, "<p>stale</p>"));
+        assertEquals(1, synchronizer.sync("SPC").failed());
+        assertEquals(before, firstPage());
+
+        // Между запросами страница могла получить ещё одно обновление.
+        fake.enqueueList(listJson(pageJson(1, "Page", 3)));
+        fake.setContent("1", contentJson(1, "Page", 4, "<p>latest</p>"));
+        assertEquals(1, synchronizer.sync("SPC").updated());
+        assertEquals(4, firstPage().version());
+    }
+
+    @Test
+    void invalidRootAndInvalidUpdatePreserveAllRowsAndAllowNextPage() throws Exception {
+        Snapshot before = seedFirstPage();
+        fake.setContent("1", pageJson(1, "Page", 2));
+        assertFalse(synchronizer.sync("SPC", List.of(1L)).listComplete());
+        assertEquals(before, firstPage());
+
+        fake.enqueueList(listJson(pageJson(1, "Page", 2), pageJson(2, "Next", 1)));
+        fake.setContent("2", contentJson(2, "Next", 1, "<p>following</p>"));
+        assertEquals(new SyncReport(1, 0, 0, 0, 1, true, null), synchronizer.sync("SPC"));
+        assertEquals(before, firstPage());
+        assertEquals(1, store.search("following", 10).size());
+        assertFalse(vectorSnapshot(2).isEmpty());
+    }
+
+    @Test
+    void movedPageDeletionRollsBackOnFailureAndSucceedsOnRetry() throws Exception {
+        Snapshot before = seedFirstPage();
+        String list = listJson(pageJson(1, "Page", 2));
+        fake.setContent("1", contentJson(1, "Page", 2, "<p>foreign</p>").replace("SPC", "OTHER"));
+        try (Statement st = store.getConnection().createStatement()) {
+            st.execute("CREATE TRIGGER stop_delete BEFORE DELETE ON pages "
+                    + "BEGIN SELECT RAISE(ABORT, 'delete failed'); END");
+            fake.enqueueList(list);
+            assertEquals(new SyncReport(0, 0, 0, 0, 1, true, null), synchronizer.sync("SPC"));
+            assertEquals(before, firstPage());
+            assertTrue(store.search("foreign", 10).isEmpty());
+            st.execute("DROP TRIGGER stop_delete");
+        }
+        fake.enqueueList(list);
+        assertEquals(new SyncReport(0, 0, 0, 1, 0, true, null), synchronizer.sync("SPC"));
+        assertTrue(store.existingPages().isEmpty());
+        assertEquals(0, countChunks());
+        assertEquals(0, countFts());
+        assertEquals(0, countVectors());
+        assertTrue(store.search("foreign", 10).isEmpty());
+    }
+
     @Test
     void embeddingFailureRollsBackUpdatedPageAndContinuesWithNextPage() throws Exception {
         fake.enqueueList(listJson(pageJson(1, "Первая", 1)));

@@ -61,9 +61,11 @@ public final class Parser {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
             DocumentBuilder builder = factory.newDocumentBuilder();
+            // Стандартный обработчик может вывести фрагменты разметки в stderr.
+            builder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler());
             return builder.parse(new InputSource(new StringReader(wrapped)));
         } catch (SAXException e) {
-            throw new ParseException("Не удалось разобрать body.storage: " + e.getMessage(), e);
+            throw new ParseException("Не удалось разобрать body.storage", e);
         } catch (IOException | ParserConfigurationException e) {
             throw new ParseException("Ошибка разбора body.storage", e);
         }

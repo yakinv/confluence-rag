@@ -213,6 +213,15 @@ class McpServerTest {
     }
 
     @Test
+    void mainEntryPointIgnoresInvalidSyncRoots() {
+        Map<String, String> env = localEnv(dbPath);
+        env.put("CONFLUENCE_RAG_ROOT_PAGES", "1,");
+        client = startServer(env, Main.class);
+        assertEquals("search_documentation", client.listTools().tools().getFirst().name());
+        assertFalse(call(Map.of("query", "интеграция")).isError());
+    }
+
+    @Test
     void mainEntryPointStartsMcpWithoutStdoutDiagnostics() {
         client = startServer(localEnv(dbPath), Main.class);
 

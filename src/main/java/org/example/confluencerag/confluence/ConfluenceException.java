@@ -3,9 +3,8 @@ package org.example.confluencerag.confluence;
 /**
  * Ошибка обращения к Confluence REST API.
  *
- * <p>Сообщение об ошибке никогда не содержит токен: текст ответа сервера
- * используется только как диагностическая информация, а {@code Authorization}
- * передаётся исключительно в HTTP-заголовке.
+ * <p>Низкоуровневые исключения могут содержать URI, заголовки или часть тела
+ * ответа. Передаём только безопасное описание и статус.
  */
 public class ConfluenceException extends RuntimeException {
 
@@ -14,11 +13,6 @@ public class ConfluenceException extends RuntimeException {
 
     public ConfluenceException(String message, int httpStatus) {
         super(message);
-        this.httpStatus = httpStatus;
-    }
-
-    public ConfluenceException(String message, int httpStatus, Throwable cause) {
-        super(message, cause);
         this.httpStatus = httpStatus;
     }
 

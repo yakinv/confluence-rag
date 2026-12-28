@@ -135,12 +135,16 @@ public final class VectorStore {
      * операции с векторами выполнять не нужно.
      */
     public boolean hasVectorTable() {
+        return hasVectorTable(conn);
+    }
+
+    static boolean hasVectorTable(Connection conn) {
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery(
                      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_chunks'")) {
             return rs.next();
         } catch (SQLException e) {
-            return false;
+            throw new StorageException("Не удалось проверить наличие vec_chunks", e);
         }
     }
 

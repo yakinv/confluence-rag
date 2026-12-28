@@ -140,9 +140,16 @@ public final class Synchronizer {
             }
             try {
                 PageContent content = client.getPageContent(ref.id());
+                // Устаревший ответ не подтверждает ни обновление, ни перенос страницы.
+                if (content.version() < ref.version() || (oldVersion != null && content.version() < oldVersion)) {
+                    failed++;
+                    LOG.warning("Получена устаревшая версия страницы " + ref.id());
+                    continue;
+                }
                 // Индексируем только настроенное пространство.
                 if (!spaceKey.equalsIgnoreCase(content.spaceKey())) {
-                    LOG.fine("Пропускаем страницу из другого пространства: " + ref.id());
+                    // Общая фаза очистки удалит старую запись и векторы в одной транзакции.
+                    remoteIds.remove(ref.id());
                     continue;
                 }
                 List<ParsedBlock> blocks = parser.parse(content.bodyStorage());
@@ -216,15 +223,11 @@ public final class Synchronizer {
         List<PageRef> refs = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
         for (long rootId : rootPageIds) {
-            PageContent root = client.getPageContent(rootId);
-            if (!spaceKey.equalsIgnoreCase(root.spaceKey())) {
-                throw new ConfluenceException("Корневая страница " + rootId
-                        + " (" + root.title() + ") не находится в пространстве " + spaceKey, 0);
-            }
+            PageContent root = client.getPageContent(rootId, spaceKey);
             if (seen.add(rootId)) {
                 refs.add(new PageRef(rootId, root.title(), root.spaceKey(), root.version(), root.url()));
             }
-            for (PageRef child : client.listDescendantPages(rootId)) {
+            for (PageRef child : client.listDescendantPages(rootId, spaceKey)) {
                 if (seen.add(child.id())) {
                     refs.add(child);
                 }

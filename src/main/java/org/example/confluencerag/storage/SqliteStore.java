@@ -39,19 +39,35 @@ public final class SqliteStore implements AutoCloseable {
      * @param sqliteVecDll путь к DLL sqlite-vec (или null, если не нужен)
      */
     public SqliteStore(String dbPath, String sqliteVecDll) {
+        this(dbPath, sqliteVecDll, false);
+    }
+
+    /** Без модели расширение требуется только для очистки уже существующих векторов. */
+    public static SqliteStore openForSync(String dbPath, String sqliteVecDll, boolean generateVectors) {
+        return new SqliteStore(dbPath, Objects.requireNonNull(sqliteVecDll), !generateVectors);
+    }
+
+    private SqliteStore(String dbPath, String sqliteVecDll, boolean cleanupOnly) {
         Objects.requireNonNull(dbPath, "dbPath");
+        String url = "jdbc:sqlite:" + dbPath + (sqliteVecDll == null ? "" : "?enable_load_extension=true");
         try {
-            // Включаем загрузку расширений, если указан DLL
-            String url = sqliteVecDll != null 
-                    ? "jdbc:sqlite:" + dbPath + "?enable_load_extension=true" 
-                    : "jdbc:sqlite:" + dbPath;
             this.conn = DriverManager.getConnection(url);
-            if (sqliteVecDll != null) {
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось открыть SQLite-базу: " + dbPath, e);
+        }
+        try {
+            if (sqliteVecDll != null && (!cleanupOnly || VectorStore.hasVectorTable(conn))) {
                 loadSqliteVec(sqliteVecDll);
             }
             createSchema();
-        } catch (SQLException e) {
-            throw new StorageException("Не удалось открыть/создать SQLite-базу: " + dbPath, e);
+        } catch (SQLException | RuntimeException e) {
+            try {
+                conn.close();
+            } catch (SQLException closeError) {
+                e.addSuppressed(closeError);
+            }
+            if (e instanceof RuntimeException runtime) throw runtime;
+            throw new StorageException("Не удалось создать SQLite-схему: " + dbPath, e);
         }
     }
 
@@ -69,6 +85,8 @@ public final class SqliteStore implements AutoCloseable {
         try (Statement st = conn.createStatement()) {
             String safePath = dllPath.replace("\\", "/").replace("'", "''");
             st.execute("SELECT load_extension('" + safePath + "')");
+        } catch (SQLException e) {
+            throw new StorageException("Не удалось загрузить sqlite-vec: " + dllPath, e);
         }
         // Проверяем версию
         try (Statement st = conn.createStatement();

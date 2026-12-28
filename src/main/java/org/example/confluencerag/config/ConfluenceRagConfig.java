@@ -84,7 +84,7 @@ public final class ConfluenceRagConfig {
                 env.getOrDefault(ENV_DB_PATH, DEFAULT_DB_PATH),
                 env.getOrDefault(ENV_MODEL_DIR, DEFAULT_MODEL_DIR),
                 env.getOrDefault(ENV_SQLITE_VEC_DLL, DEFAULT_SQLITE_VEC_DLL),
-                parseRootPageIds(env.get(ENV_ROOT_PAGES)));
+                List.of());
     }
 
     private ConfluenceRagConfig(String baseUrl, String token, String spaceKey,
@@ -165,13 +165,14 @@ public final class ConfluenceRagConfig {
             return List.of();
         }
         List<Long> ids = new ArrayList<>();
-        for (String part : raw.split(",")) {
+        for (String part : raw.split(",", -1)) {
             String id = part.trim();
-            if (id.isEmpty()) {
-                continue;
-            }
             try {
-                ids.add(Long.parseLong(id));
+                long pageId = Long.parseLong(id);
+                if (pageId <= 0) {
+                    throw new NumberFormatException();
+                }
+                ids.add(pageId);
             } catch (NumberFormatException e) {
                 throw new ConfigException("Некорректный ID корневой страницы в "
                         + ENV_ROOT_PAGES + ": " + id);

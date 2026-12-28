@@ -19,13 +19,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Клиент Confluence Data Center 8.2.3 на JDK HttpClient.
  *
  * <p>Токен передаётся только в заголовке {@code Authorization: Bearer ...} и
- * никогда не попадает в сообщения об ошибках или логи: в них фигурирует лишь URL
- * запроса (без секретов).
+ * не включается в диагностику. Маршрут для сообщений задаётся отдельно от URI.
  *
  * <p>Получение списка страниц использует полноценную пагинацию по
  * {@code _links.next}; CQL как источник перечня не применяется.
@@ -36,6 +36,9 @@ public final class ConfluenceClient implements AutoCloseable {
     private static final int MAX_PAGES = 1_000_000;
     private static final int MAX_RETRIES = 3;
     private static final long RETRY_BACKOFF_MILLIS = 250L;
+    private static final String CONTENT = "/rest/api/content";
+    private static final String PAGE = CONTENT + "/{id}";
+    private static final String CHILDREN = PAGE + "/child/page";
 
     private final String baseUrl;
     private final Origin baseOrigin;
@@ -75,7 +78,7 @@ public final class ConfluenceClient implements AutoCloseable {
         try {
             parsed = URI.create(u);
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Некорректный URL Confluence", e);
+            throw new IllegalArgumentException("Некорректный URL Confluence");
         }
         if (!("http".equalsIgnoreCase(parsed.getScheme())
                 || "https".equalsIgnoreCase(parsed.getScheme()))
@@ -97,21 +100,9 @@ public final class ConfluenceClient implements AutoCloseable {
      */
     public List<PageRef> listPages(String spaceKey) {
         Objects.requireNonNull(spaceKey, "spaceKey");
-        List<PageRef> all = new ArrayList<>();
-        String url = baseUrl + "/rest/api/content?spaceKey=" + enc(spaceKey)
+        String url = baseUrl + CONTENT + "?spaceKey=" + enc(spaceKey)
                 + "&type=page&status=current&expand=version,space&limit=200";
-        int pages = 0;
-        while (url != null) {
-            if (++pages > MAX_PAGES) {
-                throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
-            }
-            JsonNode root = getJson(url);
-            for (JsonNode r : requireResults(root)) {
-                all.add(toPageRef(r));
-            }
-            url = nextPageUrl(root);
-        }
-        return all;
+        return readPages(url, CONTENT, spaceKey);
     }
 
     /**
@@ -122,13 +113,18 @@ public final class ConfluenceClient implements AutoCloseable {
      * @throws ConfluenceException если любой запрос списка дочерних страниц завершился ошибкой
      */
     public List<PageRef> listDescendantPages(long rootId) {
+        return listDescendantPages(rootId, null);
+    }
+
+    public List<PageRef> listDescendantPages(long rootId, String spaceKey) {
         List<PageRef> result = new ArrayList<>();
         Set<Long> visited = new HashSet<>();
+        visited.add(rootId);
         Deque<Long> queue = new ArrayDeque<>();
         queue.add(rootId);
         while (!queue.isEmpty()) {
             long id = queue.poll();
-            for (PageRef child : listChildPages(id)) {
+            for (PageRef child : listChildPages(id, spaceKey)) {
                 if (visited.add(child.id())) {
                     result.add(child);
                     queue.add(child.id());
@@ -138,21 +134,48 @@ public final class ConfluenceClient implements AutoCloseable {
         return result;
     }
 
-    private List<PageRef> listChildPages(long parentId) {
+    private List<PageRef> listChildPages(long parentId, String spaceKey) {
+        String url = baseUrl + CONTENT + "/" + parentId + "/child/page?limit=200&expand=version,space";
+        return readPages(url, CHILDREN, spaceKey);
+    }
+
+    private List<PageRef> readPages(String url, String route, String spaceKey) {
         List<PageRef> all = new ArrayList<>();
-        String url = baseUrl + "/rest/api/content/" + parentId + "/child/page?limit=200";
         int pages = 0;
         while (url != null) {
             if (++pages > MAX_PAGES) {
-                throw new ConfluenceException("Превышено допустимое число страниц пагинации", 0);
+                throw requestError(route, 0, "Превышено допустимое число страниц пагинации");
             }
-            JsonNode root = getJson(url);
-            for (JsonNode r : requireResults(root)) {
-                all.add(toPageRef(r));
+            url = getJson(url, route, root -> {
+                for (JsonNode r : requireResults(root)) {
+                    PageRef page = toPageRef(r);
+                    if (spaceKey != null && !spaceKey.equalsIgnoreCase(page.spaceKey())) {
+                        throw malformedResponse("Страница из другого пространства в списке");
+                    }
+                    all.add(page);
+                }
+                return nextPageUrl(root);
+            });
+            if (url != null && CHILDREN.equals(route)) {
+                url = withChildExpansion(url);
             }
-            url = nextPageUrl(root);
         }
         return all;
+    }
+
+    // Сохраняем путь и параметры пагинации, даже если сервер потерял часть expand.
+    private static String withChildExpansion(String url) {
+        int separator = url.indexOf('?');
+        if (separator < 0) {
+            return url + "?expand=version,space";
+        }
+        StringBuilder next = new StringBuilder(url.substring(0, separator + 1));
+        for (String param : url.substring(separator + 1).split("&")) {
+            if (!param.isEmpty() && !param.startsWith("expand=")) {
+                next.append(param).append('&');
+            }
+        }
+        return next.append("expand=version,space").toString();
     }
 
     /**
@@ -162,31 +185,47 @@ public final class ConfluenceClient implements AutoCloseable {
      *                             или с другим HTTP-статусом при ошибке
      */
     public PageContent getPageContent(long id) {
-        String url = baseUrl + "/rest/api/content/" + id + "?expand=body.storage,version,space";
-        JsonNode root = getJson(url);
-        long pid = root.path("id").asLong(id);
-        String title = root.path("title").asText("");
-        String spaceKey = root.path("space").path("key").asText("");
-        int version = root.path("version").path("number").asInt(0);
-        String body = root.path("body").path("storage").path("value").asText("");
-        String pageUrl = resolveUrl(root.path("_links").path("webui").asText(""), pid);
-        return new PageContent(pid, title, spaceKey, pageUrl, version, body);
+        return getPageContent(id, null);
+    }
+
+    /** Для корневой страницы проверяем пространство до начала обхода дерева. */
+    public PageContent getPageContent(long id, String requiredSpace) {
+        String url = baseUrl + CONTENT + "/" + id + "?expand=body.storage,version,space";
+        return getJson(url, PAGE, root -> {
+            PageContent page = parsePage(root, id);
+            if (requiredSpace != null && !requiredSpace.equalsIgnoreCase(page.spaceKey())) {
+                throw malformedResponse("Корневая страница вне настроенного пространства");
+            }
+            return page;
+        });
+    }
+
+    private PageContent parsePage(JsonNode root, long id) {
+        PageRef page = toPageRef(root);
+        if (page.id() != id) {
+            throw malformedResponse("ID страницы не совпадает с запрошенным ID " + id);
+        }
+        JsonNode body = root.path("body").path("storage").path("value");
+        if (!body.isTextual()) {
+            throw malformedResponse("Поле body.storage.value должно быть строкой");
+        }
+        return new PageContent(id, page.title(), page.spaceKey(), page.url(), page.version(), body.asText());
     }
 
     private PageRef toPageRef(JsonNode r) {
         if (r == null || !r.isObject()) {
-            throw malformedListResponse("Элемент results должен быть объектом страницы");
+            throw malformedResponse("Ожидался JSON-объект страницы");
         }
         long id = requiredLong(r.get("id"), "id");
         String title = requiredText(r.get("title"), "title");
         JsonNode space = r.get("space");
         if (space == null || !space.isObject()) {
-            throw malformedListResponse("У страницы отсутствует объект space");
+            throw malformedResponse("У страницы отсутствует объект space");
         }
         String spaceKey = requiredText(space.get("key"), "space.key");
         JsonNode versionNode = r.get("version");
         if (versionNode == null || !versionNode.isObject()) {
-            throw malformedListResponse("У страницы отсутствует объект version");
+            throw malformedResponse("У страницы отсутствует объект version");
         }
         int version = requiredInt(versionNode.get("number"), "version.number");
 
@@ -194,12 +233,12 @@ public final class ConfluenceClient implements AutoCloseable {
         JsonNode links = r.get("_links");
         if (links != null) {
             if (!links.isObject()) {
-                throw malformedListResponse("Поле _links страницы должно быть объектом");
+                throw malformedResponse("Поле _links страницы должно быть объектом");
             }
             JsonNode webuiNode = links.get("webui");
             if (webuiNode != null) {
                 if (!webuiNode.isTextual()) {
-                    throw malformedListResponse("Поле _links.webui страницы должно быть строкой");
+                    throw malformedResponse("Поле _links.webui страницы должно быть строкой");
                 }
                 webui = webuiNode.asText();
             }
@@ -210,11 +249,11 @@ public final class ConfluenceClient implements AutoCloseable {
 
     private JsonNode requireResults(JsonNode root) {
         if (root == null || !root.isObject()) {
-            throw malformedListResponse("Ответ списка страниц должен быть JSON-объектом");
+            throw malformedResponse("Ответ списка страниц должен быть JSON-объектом");
         }
         JsonNode results = root.get("results");
         if (results == null || !results.isArray()) {
-            throw malformedListResponse("В ответе списка страниц поле results должно быть массивом");
+            throw malformedResponse("В ответе списка страниц поле results должно быть массивом");
         }
         return results;
     }
@@ -225,32 +264,28 @@ public final class ConfluenceClient implements AutoCloseable {
             return null;
         }
         if (!links.isObject()) {
-            throw malformedListResponse("Поле _links в ответе списка страниц должно быть объектом");
+            throw malformedResponse("Поле _links в ответе списка страниц должно быть объектом");
         }
         JsonNode next = links.get("next");
         if (next == null) {
             return null;
         }
         if (!next.isTextual() || next.asText().isBlank()) {
-            throw malformedListResponse("Поле _links.next должно быть непустой строкой");
+            throw malformedResponse("Поле _links.next должно быть непустой строкой");
         }
-        try {
-            return resolveNext(next.asText());
-        } catch (ConfluenceException e) {
-            throw new ConfluenceException("Некорректное поле _links.next в ответе списка страниц", 0, e);
-        }
+        return resolveNext(next.asText());
     }
 
     private static String requiredText(JsonNode value, String field) {
         if (value == null || !value.isTextual() || value.asText().isBlank()) {
-            throw malformedListResponse("Поле страницы " + field + " должно быть непустой строкой");
+            throw malformedResponse("Поле страницы " + field + " должно быть непустой строкой");
         }
         return value.asText();
     }
 
     private static long requiredLong(JsonNode value, String field) {
         if (value == null || !(value.isTextual() || value.isIntegralNumber())) {
-            throw malformedListResponse("Поле страницы " + field + " должно быть целым числом");
+            throw malformedResponse("Поле страницы " + field + " должно быть целым числом");
         }
         try {
             long parsed = Long.parseLong(value.asText());
@@ -259,13 +294,13 @@ public final class ConfluenceClient implements AutoCloseable {
             }
             return parsed;
         } catch (NumberFormatException e) {
-            throw malformedListResponse("Поле страницы " + field + " содержит некорректный ID");
+            throw malformedResponse("Поле страницы " + field + " содержит некорректный ID");
         }
     }
 
     private static int requiredInt(JsonNode value, String field) {
-        if (value == null || !(value.isTextual() || value.isIntegralNumber())) {
-            throw malformedListResponse("Поле страницы " + field + " должно быть целым числом");
+        if (value == null || !value.isIntegralNumber()) {
+            throw malformedResponse("Поле страницы " + field + " должно быть целым числом");
         }
         try {
             int parsed = Integer.parseInt(value.asText());
@@ -274,12 +309,12 @@ public final class ConfluenceClient implements AutoCloseable {
             }
             return parsed;
         } catch (NumberFormatException e) {
-            throw malformedListResponse("Поле страницы " + field + " содержит некорректную версию");
+            throw malformedResponse("Поле страницы " + field + " содержит некорректную версию");
         }
     }
 
-    private static ConfluenceException malformedListResponse(String details) {
-        return new ConfluenceException("Некорректный ответ списка страниц Confluence: " + details, 0);
+    private static ConfluenceException malformedResponse(String details) {
+        return new ConfluenceException("Некорректный ответ Confluence: " + details, 0);
     }
 
     private String resolveUrl(String webui, long id) {
@@ -314,12 +349,12 @@ public final class ConfluenceClient implements AutoCloseable {
             }
 
             Origin targetOrigin = originOf(resolved);
-            if (resolved.getUserInfo() != null || !baseOrigin.equals(targetOrigin)) {
+            if (resolved.getUserInfo() != null || resolved.getFragment() != null || !baseOrigin.equals(targetOrigin)) {
                 throw new ConfluenceException("URL пагинации указывает на недоверенный origin", 0);
             }
             return resolved.toASCIIString();
         } catch (IllegalArgumentException e) {
-            throw new ConfluenceException("Недопустимый URL пагинации", 0, e);
+            throw new ConfluenceException("Недопустимый URL пагинации", 0);
         }
     }
 
@@ -355,42 +390,55 @@ public final class ConfluenceClient implements AutoCloseable {
     record Origin(String scheme, String host, int port) {
     }
 
-    private JsonNode getJson(String url) {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(timeout)
-                .header("Authorization", "Bearer " + token)
-                .header("Accept", "application/json")
-                .GET()
-                .build();
+    private static ConfluenceException requestError(String route, int status, String category) {
+        String http = status == 0 ? "" : " HTTP " + status;
+        return new ConfluenceException("GET " + route + http + ": " + category, status);
+    }
+
+    private <T> T getJson(String url, String route, Function<JsonNode, T> decode) {
+        HttpRequest request;
+        try {
+            request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(timeout)
+                    .header("Authorization", "Bearer " + token)
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+        } catch (IllegalArgumentException e) {
+            throw requestError(route, 0, "Некорректные параметры запроса");
+        }
         HttpResponse<String> response = null;
         for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
             try {
                 response = http.send(request, HttpResponse.BodyHandlers.ofString());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new ConfluenceException("Прерван запрос к Confluence: " + url, 0, e);
+                throw requestError(route, 0, "Запрос прерван");
+            } catch (IllegalArgumentException e) {
+                throw requestError(route, 0, "Некорректные параметры запроса");
             } catch (IOException e) {
                 if (attempt == MAX_RETRIES) {
-                    throw new ConfluenceException("Ошибка сети при запросе к Confluence: " + url, 0, e);
+                    throw requestError(route, 0, "Ошибка сети");
                 }
-                sleepBeforeRetry(attempt);
+                sleepBeforeRetry(attempt, route, 0);
                 continue;
             }
             if (!isRetryable(response.statusCode()) || attempt == MAX_RETRIES) {
                 break;
             }
-            sleepBeforeRetry(attempt);
+            sleepBeforeRetry(attempt, route, response.statusCode());
         }
 
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
-            throw new ConfluenceException("Confluence вернул HTTP " + status + " для " + url, status);
+            throw requestError(route, status, "Ошибка HTTP");
         }
         try {
-            return mapper.readTree(response.body());
+            return decode.apply(mapper.readTree(response.body()));
         } catch (JacksonException e) {
-            throw new ConfluenceException("Не удалось разобрать JSON-ответ Confluence: " + url, status, e);
+            throw requestError(route, status, "Некорректный JSON");
+        } catch (ConfluenceException e) {
+            throw requestError(route, status, e.getMessage());
         }
     }
 
@@ -398,12 +446,12 @@ public final class ConfluenceClient implements AutoCloseable {
         return status == 429 || status == 502 || status == 503 || status == 504;
     }
 
-    private static void sleepBeforeRetry(int attempt) {
+    private static void sleepBeforeRetry(int attempt, String route, int status) {
         try {
             Thread.sleep(RETRY_BACKOFF_MILLIS * (1L << attempt));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new ConfluenceException("Прервано ожидание повтора запроса к Confluence", 0, e);
+            throw requestError(route, status, "Прервано ожидание повтора запроса");
         }
     }
 

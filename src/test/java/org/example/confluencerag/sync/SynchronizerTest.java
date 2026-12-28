@@ -323,7 +323,8 @@ class SynchronizerTest {
         SyncReport report = synchronizer.sync("SPC", List.of(1L));
 
         assertFalse(report.listComplete());
-        assertTrue(report.error().contains("SPC"));
+        assertTrue(report.error().contains("пространства"));
+        assertFalse(report.error().contains("Корень"));
         assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
     }
 
@@ -336,6 +337,79 @@ class SynchronizerTest {
         assertFalse(report.listComplete());
         assertTrue(report.error().contains("404"));
         assertTrue(store.existingPages().isEmpty(), "индекс не должен меняться");
+    }
+
+    @Test
+    void invalidContentPreservesIndexedVersionAndText() {
+        seedExistingPage();
+        String valid = contentJson(1, "Первая", 2, "new");
+        for (String invalid : List.of(pageJson(1, "Первая", 2),
+                valid.replace("\"new\"", "null"), valid.replace("\"new\"", "42"),
+                contentJson(2, "Другая", 2, "new"), contentJson(1, "", 2, "new"),
+                contentJson(1, "Первая", 0, "new"), valid.replace("SPC", ""))) {
+            fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+            fake.setContent("1", invalid);
+            assertEquals(1, synchronizer.sync("SPC").failed(), invalid);
+            assertEquals(1, store.existingPages().getFirst().version());
+            assertEquals(1, store.search("сохранённый текст", 10).size());
+        }
+    }
+
+    @Test
+    void explicitEmptyContentClearsOldText() {
+        seedExistingPage();
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, ""));
+        assertEquals(1, synchronizer.sync("SPC").updated());
+        assertEquals(2, store.existingPages().getFirst().version());
+        assertTrue(store.search("сохранённый текст", 10).isEmpty());
+    }
+
+    @Test
+    void rejectsForeignPageBeforeAnyChangeOrVersionComparison() {
+        seedExistingPage();
+        fake.enqueueList(listJson(pageJson(2, "Вторая", 1), pageJson(1, "Первая", 1).replace("SPC", "OTHER")));
+        SyncReport report = synchronizer.sync("SPC");
+        assertFailedListPreservesExistingPage(report);
+        assertEquals(0, report.unchanged());
+        assertEquals(0, report.removed());
+        assertEquals(1, fake.contentRequests());
+    }
+
+    @Test
+    void rejectsInvalidRootAndForeignChildBeforeTraversingItsSubtree() {
+        seedExistingPage();
+        fake.setContent("2", pageJson(2, "Root", 1));
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC", List.of(2L)));
+        assertTrue(fake.childQueries().isEmpty());
+        fake.setContent("2", contentJson(2, "Root", 1, ""));
+        fake.enqueueChildren("2", listJson(pageJson(3, "Child", 1).replace("SPC", "OTHER")));
+        assertFailedListPreservesExistingPage(synchronizer.sync("SPC", List.of(2L)));
+        assertEquals(1, fake.childQueries().size());
+    }
+
+    @Test
+    void reportOmitsSensitivePaginationDetails() {
+        fake.enqueueList("""
+                {"results":[],"_links":{"next":"/rest/api/content?key=QUERY_MARK"}}
+                """);
+        fake.enqueueListStatus(200);
+        fake.enqueueListStatus(500);
+        SyncReport report = synchronizer.sync("SPC");
+        assertFalse(report.listComplete());
+        assertTrue(report.error().contains("GET /rest/api/content HTTP 500"));
+        assertFalse(report.error().contains("QUERY_MARK"));
+        assertFalse(report.error().contains(fake.baseUrl()));
+    }
+
+    @Test
+    void removesPageMovedBetweenListingAndDownload() {
+        seedExistingPage();
+        fake.enqueueList(listJson(pageJson(1, "Первая", 2)));
+        fake.setContent("1", contentJson(1, "Первая", 2, "new").replace("SPC", "OTHER"));
+        assertEquals(1, synchronizer.sync("SPC").removed());
+        assertTrue(store.search("сохранённый текст", 10).isEmpty());
+        assertTrue(store.existingPages().isEmpty());
     }
 
     @Test
